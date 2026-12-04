@@ -416,7 +416,7 @@ fn install_atomic(staged: &Path, target: &Path) -> Result<()> {
             return Err(err)
                 .with_context(|| format!("Could not move new binary into {}", target.display()));
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(windows))]
