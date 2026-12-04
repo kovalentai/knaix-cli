@@ -77,7 +77,7 @@ impl PinnedKey {
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::fs_util::hex_encode(bytes)
 }
 
 /// Why a ticket was refused. The names are the spec's, so this machine's log

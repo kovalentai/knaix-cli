@@ -46,8 +46,15 @@ pub fn running_pid() -> Option<u32> {
 }
 
 #[cfg(unix)]
+fn valid_pid(pid: u32) -> Option<libc::pid_t> {
+    // Values above i32::MAX wrap to negative pid_t, which kill(2) treats as a
+    // process group or every process owned by this user (-1).
+    libc::pid_t::try_from(pid).ok().filter(|&p| p > 0)
+}
+
+#[cfg(unix)]
 pub fn alive(pid: u32) -> bool {
-    pid != 0 && unsafe { libc::kill(pid as i32, 0) == 0 }
+    valid_pid(pid).is_some_and(|p| unsafe { libc::kill(p, 0) == 0 })
 }
 
 #[cfg(not(unix))]
@@ -64,8 +71,11 @@ pub fn stop_running() -> bool {
     if pid == std::process::id() {
         return false;
     }
+    let Some(raw) = valid_pid(pid) else {
+        return false;
+    };
     unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
+        libc::kill(raw, libc::SIGTERM);
     }
     for _ in 0..50 {
         if !alive(pid) {
@@ -939,5 +949,14 @@ mod tests {
             .unwrap();
             assert_eq!(api.calls().len(), 1, "a {status} beat was followed at once");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_positive_and_overflowing_pids_are_never_treated_as_alive() {
+        assert!(!alive(0));
+        assert!(!alive(u32::MAX));
+        assert!(!alive((i32::MAX as u32) + 1));
+        assert!(alive(std::process::id()));
     }
 }

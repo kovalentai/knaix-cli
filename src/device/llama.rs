@@ -194,11 +194,7 @@ fn record_path(dir: &Path) -> PathBuf {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut f =
-        fs::File::open(path).with_context(|| format!("Could not read {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut f, &mut hasher)?;
-    Ok(crate::device::ticket::hex(&hasher.finalize()))
+    crate::fs_util::sha256_file(path)
 }
 
 /// Whether a file in an archive is one the device needs: the binary, ggml's
@@ -352,9 +348,22 @@ async fn download(
     }
     let mut file = fs::File::create(path)?;
     let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("The download was interrupted")?;
+        written = written.saturating_add(chunk.len() as u64);
+        if written > archive.bytes {
+            drop(file);
+            let _ = fs::remove_file(path);
+            bar.finish_and_clear();
+            return Err(anyhow!(
+                "{} is larger than its pinned size ({} bytes). Download aborted.",
+                archive.name,
+                archive.bytes
+            ))
+            .coded(Code::Denied);
+        }
         hasher.update(&chunk);
         file.write_all(&chunk)?;
         bar.inc(chunk.len() as u64);
@@ -624,6 +633,24 @@ mod tests {
         assert!(!install_root()
             .join(format!(".staging-{}", std::process::id()))
             .exists());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_archive_is_aborted_before_finishing() {
+        let _home = ScratchHome::new();
+        let v = variant("test-big", "0".repeat(64), 4);
+        let base = host(v, 200, b"more-than-four-bytes".to_vec()).await;
+
+        let err = ensure_installed_from(&base, &reqwest::Client::new(), v, false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(code_of(&err), Code::Denied);
+        assert!(
+            err.to_string().contains("larger than its pinned size"),
+            "{err}"
+        );
+        assert!(!install_dir(v).exists());
     }
 
     #[tokio::test]

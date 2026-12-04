@@ -3,6 +3,7 @@ use crate::exit::{Code, WithCode};
 use anyhow::{anyhow, Context, Result};
 use axum::{
     extract::{Extension, Query},
+    http::{header, HeaderMap, HeaderValue},
     response::Html,
     routing::get,
     Router,
@@ -10,7 +11,10 @@ use axum::{
 use colored::*;
 use serde::Deserialize;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use tokio::sync::Notify;
 
 /// How long to wait for the browser before giving up. Long enough for an MFA
@@ -31,7 +35,8 @@ pub struct CallbackParams {
 
 #[derive(Clone)]
 struct AppState {
-    completed: Arc<Mutex<bool>>,
+    completed: Arc<AtomicBool>,
+    save_error: Arc<Mutex<Option<String>>>,
     done: Arc<Notify>,
     expected_state: String,
 }
@@ -39,6 +44,24 @@ struct AppState {
 /// Page shown when a callback arrives with a missing or mismatched state
 /// nonce. The token is never stored in that case.
 const REJECTED_HTML: &str = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Knaix</title></head><body style=\"font-family:sans-serif;text-align:center;padding:64px;color:#0f172a\"><h1>Authentication rejected</h1><p>This login callback did not match the request started by your terminal. You can close this window and run <code>knaix login</code> again.</p></body></html>";
+
+/// Page shown when saving the session to disk fails.
+const SAVE_FAILED_HTML: &str = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Knaix</title></head><body style=\"font-family:sans-serif;text-align:center;padding:64px;color:#0f172a\"><h1>Could not save session</h1><p>The sign-in succeeded, but the CLI could not write your session to disk. Check your terminal for details.</p></body></html>";
+
+/// Headers on every callback response so the URL carrying the session token is
+/// never cached by the browser or leaked via Referer.
+fn callback_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers
+}
 
 /// The hosted dashboard that serves the CLI sign-in page in production.
 const DEFAULT_AUTH_BASE: &str = "https://app.kovalentai.com/cli-auth";
@@ -68,7 +91,7 @@ fn auth_base(api_url: &str) -> String {
 fn new_state_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes).expect("failed to read OS randomness");
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    crate::fs_util::hex_encode(&bytes)
 }
 
 /// Constant-time string comparison, so a mismatched state nonce cannot be
@@ -88,7 +111,9 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 async fn handle_callback(
     Query(params): Query<CallbackParams>,
     Extension(state): Extension<AppState>,
-) -> Html<&'static str> {
+) -> (HeaderMap, Html<&'static str>) {
+    let headers = callback_headers();
+
     // CSRF protection: only accept a callback that echoes back the exact state
     // nonce this login attempt generated. Without it, any local page could hit
     // our loopback callback and inject an attacker-controlled token.
@@ -99,26 +124,33 @@ async fn handle_callback(
             "\n{} Ignored a login callback with an invalid state token.",
             "Error:".red()
         );
-        return Html(REJECTED_HTML);
+        return (headers, Html(REJECTED_HTML));
+    }
+
+    // Single-use: ignore a duplicate callback arriving before the server exits.
+    if state.completed.swap(true, Ordering::AcqRel) {
+        return (headers, Html(REJECTED_HTML));
     }
 
     println!();
-    store_session(&params.token, &params.username).ok();
+    if let Err(err) = store_session(&params.token, &params.username) {
+        *state.save_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{err:#}"));
+        state.done.notify_one();
+        return (headers, Html(SAVE_FAILED_HTML));
+    }
 
-    *state.completed.lock().unwrap() = true;
     state.done.notify_one();
 
-    Html(
-        r###"
+    (
+        headers,
+        Html(
+            r###"
         <!DOCTYPE html>
         <html lang="en">
         <head>
             <meta charset="UTF-8">
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
             <title>Kovalent CLI Authentication</title>
-            <link rel="preconnect" href="https://fonts.googleapis.com">
-            <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-            <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
             <style>
                 * {
                     margin: 0;
@@ -364,6 +396,7 @@ async fn handle_callback(
         </body>
         </html>
     "###,
+        ),
     )
 }
 
@@ -597,7 +630,8 @@ async fn browser_login(
     let done = Arc::new(Notify::new());
 
     let state = AppState {
-        completed: Arc::new(Mutex::new(false)),
+        completed: Arc::new(AtomicBool::new(false)),
+        save_error: Arc::new(Mutex::new(None)),
         done: done.clone(),
         expected_state: expected_state.clone(),
     };
@@ -653,6 +687,14 @@ async fn browser_login(
             // A beat for the browser to finish reading the success page
             // before the server goes away with the process.
             tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            if let Some(err) = state
+                .save_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                return Err(anyhow!("{err}"));
+            }
         }
         _ = tokio::time::sleep(wait) => {
             return Err(anyhow!(
@@ -783,7 +825,8 @@ mod tests {
 
     fn state_with(expected: &str) -> AppState {
         AppState {
-            completed: Arc::new(Mutex::new(false)),
+            completed: Arc::new(AtomicBool::new(false)),
+            save_error: Arc::new(Mutex::new(None)),
             done: Arc::new(Notify::new()),
             expected_state: expected.to_string(),
         }
@@ -797,10 +840,15 @@ mod tests {
             username: "victim".to_string(),
             knaix_state: String::new(),
         };
-        let resp = handle_callback(Query(params), Extension(state.clone())).await;
+        let (headers, resp) = handle_callback(Query(params), Extension(state.clone())).await;
         assert_eq!(resp.0, REJECTED_HTML);
+        assert_eq!(headers.get(header::REFERRER_POLICY).unwrap(), "no-referrer");
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).unwrap(),
+            "no-store, no-cache, must-revalidate"
+        );
         assert!(
-            !*state.completed.lock().unwrap(),
+            !state.completed.load(Ordering::Acquire),
             "a callback without a state nonce must not complete login"
         );
     }
@@ -813,12 +861,35 @@ mod tests {
             username: "victim".to_string(),
             knaix_state: "wrong-nonce".to_string(),
         };
-        let resp = handle_callback(Query(params), Extension(state.clone())).await;
+        let (_, resp) = handle_callback(Query(params), Extension(state.clone())).await;
         assert_eq!(resp.0, REJECTED_HTML);
         assert!(
-            !*state.completed.lock().unwrap(),
+            !state.completed.load(Ordering::Acquire),
             "a callback with the wrong state nonce must not complete login"
         );
+    }
+
+    #[tokio::test]
+    async fn duplicate_callback_after_completion_is_rejected() {
+        let _home = ScratchHome::new();
+        let state = state_with("expected-nonce");
+        let first = CallbackParams {
+            token: "first-token".to_string(),
+            username: "diego".to_string(),
+            knaix_state: "expected-nonce".to_string(),
+        };
+        let (_, body) = handle_callback(Query(first), Extension(state.clone())).await;
+        assert!(body.0.contains("<span>Authenticated</span>"));
+        assert!(!body.0.contains("fonts.googleapis.com"));
+
+        let replay = CallbackParams {
+            token: "second-token".to_string(),
+            username: "attacker".to_string(),
+            knaix_state: "expected-nonce".to_string(),
+        };
+        let (_, body) = handle_callback(Query(replay), Extension(state.clone())).await;
+        assert_eq!(body.0, REJECTED_HTML);
+        assert_eq!(saved(), (Some("first-token".into()), Some("diego".into())));
     }
 
     use crate::config::{load_stored_config, ScratchHome};

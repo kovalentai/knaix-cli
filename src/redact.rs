@@ -89,8 +89,7 @@ impl Manifest {
 /// nobody mistakes it for the real value.
 pub fn hashed(value: &str) -> String {
     let digest = Sha256::digest(value.as_bytes());
-    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    format!("id:{hex}")
+    format!("id:{}", crate::fs_util::hex_encode(&digest[..6]))
 }
 
 /// Whether a token is present, and how long it is. Never what it is.
@@ -196,6 +195,24 @@ impl Scrubber {
                 let loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
                 if !loopback {
                     s.add(Some(&host), "<host removed>".to_string());
+                }
+            }
+        }
+
+        if let Ok(Some(device)) = crate::device::state::load() {
+            s.add(Some(&device.token), "<token removed>".to_string());
+            s.add(Some(&device.device_id), hashed(&device.device_id));
+            s.add(Some(&device.name), hashed(&device.name));
+            if device.api_url != PUBLIC_API_URL {
+                if let Some(host) = url::Url::parse(&device.api_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                {
+                    let loopback =
+                        matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+                    if !loopback {
+                        s.add(Some(&host), "<host removed>".to_string());
+                    }
                 }
             }
         }
@@ -554,5 +571,41 @@ mod tests {
             log_line(r#"opened "secret.pdf""#, &mut m);
         }
         assert_eq!(m.removals().len(), 1);
+    }
+
+    #[test]
+    fn device_secrets_are_scrubbed_from_free_text() {
+        let _home = crate::config::ScratchHome::new();
+        let state = crate::device::state::DeviceState {
+            device_id: "dev-99887766".into(),
+            token: "kvd_super_secret_device_token_12345".into(),
+            name: "acme-gpu-box".into(),
+            api_url: "https://control.internal.acme.test".into(),
+            ticket_key_id: "test-key-id".into(),
+            ticket_key_pem: "pem".into(),
+            gateway_port: 49152,
+            backend: "metal".into(),
+            variant: "macos-arm64".into(),
+            max_memory_bytes: None,
+            compute_tag: None,
+            joined_tailnet_by_knaix: false,
+            enrolled_at: 1,
+        };
+        crate::device::state::save(&state).unwrap();
+
+        let scrubber = Scrubber::for_this_machine();
+        let mut m = Manifest::default();
+        let out = scrubber.scrub(
+            "heartbeat failed for acme-gpu-box (dev-99887766) using kvd_super_secret_device_token_12345 at https://control.internal.acme.test",
+            "log",
+            &mut m,
+        );
+        assert!(
+            !out.contains("kvd_super_secret_device_token_12345"),
+            "{out}"
+        );
+        assert!(!out.contains("dev-99887766"), "{out}");
+        assert!(!out.contains("acme-gpu-box"), "{out}");
+        assert!(!out.contains("control.internal.acme.test"), "{out}");
     }
 }

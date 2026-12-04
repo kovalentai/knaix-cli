@@ -1,16 +1,9 @@
 use anyhow::{Context, Result};
-// Only the unix permission-hardening block below colours anything.
-#[cfg(unix)]
-use colored::Colorize;
 use home::home_dir;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
@@ -102,7 +95,7 @@ pub fn get_config_path() -> PathBuf {
     let mut path = home().expect("Could not find home directory");
     path.push(".knaix");
     if !path.exists() {
-        fs::create_dir_all(&path).expect("Could not create config directory");
+        crate::fs_util::create_private_dir(&path).expect("Could not create config directory");
     }
     path.push("config.json");
     path
@@ -149,71 +142,18 @@ pub fn load_config() -> Config {
     config
 }
 
-/// Saves the config to disk atomically using the Temporary File + Rename pattern.
-/// Also hardens filesystem permissions to 0o600 on Unix to protect secrets.
+/// Saves the config to disk atomically using a unique owner-only temp file + rename.
 pub fn save_config(config: &Config) -> Result<()> {
     let target_path = get_config_path();
-    let parent_dir = target_path
-        .parent()
-        .context("Config path has no parent directory")?;
-
-    // 1. Create a hidden temporary file in the same directory as the target config.
-    // This ensures they are on the same filesystem, which is required for atomic rename.
-    let mut temp_path = PathBuf::from(parent_dir);
-    temp_path.push(".config.json.tmp");
-
-    // 2. Serialize and write the config to the temporary file.
     let content = serde_json::to_string_pretty(config).context("Could not serialize config")?;
-
-    {
-        let mut file = fs::File::create(&temp_path)
-            .with_context(|| format!("Could not create temp config at {}", temp_path.display()))?;
-
-        // Apply 0o600 permissions immediately on creation if possible
-        #[cfg(unix)]
-        {
-            let mut perms = file.metadata()?.permissions();
-            perms.set_mode(0o600);
-            file.set_permissions(perms).ok();
-        }
-
-        file.write_all(content.as_bytes())
-            .context("Failed to write data to temp config")?;
-        file.sync_all().context("Failed to flush config to disk")?;
-    }
-
-    // 3. Hardening: Ensure file and parent dir permissions are correct if not already set.
-    #[cfg(unix)]
-    {
-        if let Ok(metadata) = fs::metadata(&temp_path) {
-            let mut perms = metadata.permissions();
-            perms.set_mode(0o600);
-            if let Err(e) = fs::set_permissions(&temp_path, perms) {
-                eprintln!(
-                    "{} Failed to harden config permissions: {}",
-                    "Warning:".yellow(),
-                    e
-                );
-            }
-        }
-    }
-
-    // 4. Atomic Rename: Replace the old config with the new one.
-    // This is an atomic operation on most filesystems; prevents corruption.
-    fs::rename(&temp_path, &target_path).with_context(|| {
-        format!(
-            "Failed to move {} to {}",
-            temp_path.display(),
-            target_path.display()
-        )
-    })?;
-
-    Ok(())
+    crate::fs_util::write_private(&target_path, content.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_saved_config_reads_back_and_only_its_owner_can_read_it() {

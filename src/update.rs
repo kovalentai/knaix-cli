@@ -47,6 +47,24 @@ pub async fn check_for_update_async() {
     }
 }
 
+/// Whether a version string from the release feed is a plain dotted numeric
+/// release (e.g. `0.8.0`). Rejects control characters and arbitrary text before
+/// anything is cached or printed to a terminal.
+fn is_valid_version(version: &str) -> bool {
+    if version.is_empty() || version.len() > 32 {
+        return false;
+    }
+    let mut parts = version.split('.');
+    let mut count = 0usize;
+    for part in &mut parts {
+        if part.is_empty() || part.len() > 8 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    (2..=4).contains(&count)
+}
+
 async fn fetch_latest_version() -> Option<String> {
     let client = Client::builder()
         .timeout(Duration::from_millis(1500))
@@ -57,7 +75,7 @@ async fn fetch_latest_version() -> Option<String> {
         if response.status().is_success() {
             if let Ok(latest_version) = response.text().await {
                 let latest_version = latest_version.trim().to_string();
-                if !latest_version.is_empty() {
+                if is_valid_version(&latest_version) {
                     return Some(latest_version);
                 }
             }
@@ -101,6 +119,9 @@ pub fn newer_version_available() -> Option<String> {
         return None;
     }
     let latest = config::load_stored_config().latest_known_version?;
+    if !is_valid_version(&latest) {
+        return None;
+    }
     is_newer(env!("CARGO_PKG_VERSION"), &latest).then_some(latest)
 }
 
@@ -151,5 +172,16 @@ mod tests {
     fn a_leading_part_outranks_the_rest() {
         assert!(is_newer("0.10.0", "1.2.0"));
         assert!(!is_newer("1.2.0", "0.10.0"));
+    }
+
+    #[test]
+    fn malformed_or_escape_bearing_versions_are_rejected() {
+        assert!(super::is_valid_version("0.8.0"));
+        assert!(super::is_valid_version("1.2.3.4"));
+        assert!(!super::is_valid_version(""));
+        assert!(!super::is_valid_version("99"));
+        assert!(!super::is_valid_version("99.0.0\x1b[31m"));
+        assert!(!super::is_valid_version("0.8.0-rc1"));
+        assert!(!super::is_valid_version("v0.8.0"));
     }
 }
