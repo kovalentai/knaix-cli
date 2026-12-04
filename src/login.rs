@@ -536,10 +536,7 @@ async fn sign_in(
     password: String,
     ask_code: impl FnOnce() -> Result<String>,
 ) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .context("Could not start the HTTP client")?;
+    let client = crate::fs_util::http_client(std::time::Duration::from_secs(30))?;
 
     let mut reply = post_login(
         &client,
@@ -586,9 +583,8 @@ async fn sign_in(
 /// refused connection, no answer inside the deadline -- means there is nowhere
 /// to go.
 async fn control_plane_answers(api_url: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(PREFLIGHT_TIMEOUT_SECS))
-        .build()
+    let Ok(client) =
+        crate::fs_util::http_client(std::time::Duration::from_secs(PREFLIGHT_TIMEOUT_SECS))
     else {
         // No client to ask with is not evidence the service is down.
         return true;

@@ -138,7 +138,7 @@ fn merge_tags(ids: Vec<String>, tags: &[(String, Option<u64>)]) -> Vec<ModelInfo
 
 /// Ask one URL whether a model server lives there.
 pub async fn probe(url: &str, label: &str, timeout: Duration) -> Option<FoundServer> {
-    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
+    let client = crate::fs_util::http_client(timeout).ok()?;
     let resp = client.get(models_endpoint(url)).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -177,7 +177,7 @@ pub async fn check_generation(
     model: Option<&str>,
     timeout: Duration,
 ) -> GenerationCheck {
-    let Ok(client) = reqwest::Client::builder().timeout(timeout).build() else {
+    let Ok(client) = crate::fs_util::http_client(timeout) else {
         return GenerationCheck::Works;
     };
     let base = url.trim_end_matches('/').trim_end_matches("/v1");

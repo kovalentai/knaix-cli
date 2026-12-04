@@ -467,10 +467,7 @@ async fn heartbeat_loop(
     say: &dyn Fn(&str),
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap_or_default();
+    let client = crate::fs_util::http_client(Duration::from_secs(20)).unwrap_or_default();
     let mut wait = Duration::from_secs(0);
     let mut failures: u32 = 0;
     let mut beats: u64 = 0;
