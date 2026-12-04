@@ -511,6 +511,17 @@ enum Commands {
         strict: bool,
     },
 
+    /// Update the Knaix CLI to the latest (or a specific) published release
+    Update {
+        /// Check whether a newer release is available without installing it
+        #[clap(long, conflicts_with = "version")]
+        check: bool,
+
+        /// Install a specific published version (e.g. 0.7.0)
+        #[clap(long)]
+        version: Option<String>,
+    },
+
     /// Print the MCP client config that points an editor at a node
     Mcp {
         /// The node to configure for (falls back to the default)
@@ -775,6 +786,7 @@ fn project_globs(flags: Vec<String>, from_project: Option<&Vec<String>>) -> Vec<
 }
 
 async fn run() -> Result<()> {
+    update::cleanup_old_binary();
     let update_task = tokio::spawn(async {
         update::check_for_update_async().await;
     });
@@ -831,7 +843,8 @@ async fn run() -> Result<()> {
 
     // `doctor` reports the version as one of its own checks, so the banner
     // below would be the same news a second time.
-    let reports_its_own_version = matches!(command, Commands::Doctor { .. });
+    let reports_its_own_version =
+        matches!(command, Commands::Doctor { .. } | Commands::Update { .. });
 
     match command {
         Commands::Login {
@@ -1443,6 +1456,10 @@ async fn run() -> Result<()> {
             strict,
         } => {
             verify::run(&ctx, path, version, strict).await?;
+        }
+
+        Commands::Update { check, version } => {
+            update::run(&ctx, check, version).await?;
         }
 
         Commands::Memory {

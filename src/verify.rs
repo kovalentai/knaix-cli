@@ -33,13 +33,13 @@ const CERT_ISSUER: &str = "https://token.actions.githubusercontent.com";
 
 /// Where the checks look: the release host, and the programs that check a
 /// signature and a build's provenance. Tests point them at stand-ins.
-struct Sources<'a> {
-    releases: &'a str,
-    cosign: &'a str,
-    gh: &'a str,
+pub(crate) struct Sources<'a> {
+    pub(crate) releases: &'a str,
+    pub(crate) cosign: &'a str,
+    pub(crate) gh: &'a str,
 }
 
-const PUBLISHED: Sources<'static> = Sources {
+pub(crate) const PUBLISHED: Sources<'static> = Sources {
     releases: RELEASES_URL,
     cosign: "cosign",
     gh: "gh",
@@ -194,7 +194,7 @@ fn tool_available(tool: &str) -> bool {
 /// taken fails here rather than being followed somewhere we did not intend. The
 /// name carries the pid and a nanosecond clock so repeated runs do not collide
 /// with themselves.
-fn staging_dir() -> Result<PathBuf> {
+pub(crate) fn staging_dir() -> Result<PathBuf> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
@@ -297,7 +297,7 @@ fn no_attestation_published(stderr: &str) -> bool {
 }
 
 /// Run every check against one binary.
-async fn run_checks(
+pub(crate) async fn run_checks(
     binary: &Path,
     version: &str,
     artifact: &str,
