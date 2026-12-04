@@ -162,13 +162,7 @@ fn user_id() -> u32 {
 }
 
 pub fn create_private_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("Could not create {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
+    crate::fs_util::create_private_dir(dir)
 }
 
 pub fn load() -> Result<Option<DeviceState>> {
@@ -224,26 +218,7 @@ pub fn remove_runtime() {
 /// Write a file readable by its owner only, replacing the old one in a single
 /// rename so a crash never leaves half a token on disk.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().context("The path has no parent directory")?;
-    fs::create_dir_all(dir)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&tmp)
-            .with_context(|| format!("Could not write {}", tmp.display()))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path).with_context(|| format!("Could not replace {}", path.display()))?;
-    Ok(())
+    crate::fs_util::write_private(path, bytes)
 }
 
 pub fn now_unix() -> u64 {

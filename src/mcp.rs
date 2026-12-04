@@ -198,8 +198,7 @@ async fn require_mcp_surface(ctx: &KnaixContext, base: &str) -> Result<()> {
 fn mint_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes).expect("failed to read OS randomness");
-    let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-    format!("{}{}", TOKEN_PREFIX, hex)
+    format!("{}{}", TOKEN_PREFIX, crate::fs_util::hex_encode(&bytes))
 }
 
 /// A v4-shaped id for the key row, which the node's credential route validates.
@@ -224,7 +223,7 @@ fn new_key_id() -> String {
 /// plane: this produces the digest they compare against.
 fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
-    digest.iter().map(|b| format!("{:02x}", b)).collect()
+    crate::fs_util::hex_encode(&digest)
 }
 
 /// What the node says it did with a pushed key set.

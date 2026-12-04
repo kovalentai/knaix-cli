@@ -567,11 +567,7 @@ impl KnaixContext {
 
     pub fn with_quiet(output_format: String, quiet: bool) -> Self {
         let config = load_config();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Some(Duration::from_secs(15)))
-            .build()
+        let client = crate::fs_util::http_client(Duration::from_secs(30))
             .unwrap_or_else(|_| reqwest::Client::new());
 
         Self {
@@ -2073,6 +2069,29 @@ async fn chat_local_blocking(
     })
 }
 
+/// Buffers raw bytes from an SSE stream and yields complete newline-delimited
+/// lines as UTF-8, so multi-byte characters split across network chunks are
+/// never corrupted by per-chunk `from_utf8_lossy`.
+#[derive(Default)]
+struct SseLineReader {
+    buf: Vec<u8>,
+}
+
+impl SseLineReader {
+    fn push(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn next_line(&mut self) -> Option<String> {
+        let newline = self.buf.iter().position(|&b| b == b'\n')?;
+        let raw = &self.buf[..newline];
+        let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let line = String::from_utf8_lossy(trimmed).into_owned();
+        self.buf.drain(..=newline);
+        Some(line)
+    }
+}
+
 /// Consume the local node's SSE answer stream.
 ///
 /// The stream carries a `meta` frame with the citations and model, then a
@@ -2089,7 +2108,7 @@ async fn read_local_answer_stream(
     asked_at: std::time::Instant,
 ) -> Result<StreamOutcome> {
     let mut stream = resp.bytes_stream();
-    let mut buffer = String::new();
+    let mut lines = SseLineReader::default();
     let mut answer = String::new();
     let mut citations: Vec<Citation> = Vec::new();
     let mut model: Option<String> = None;
@@ -2102,13 +2121,9 @@ async fn read_local_answer_stream(
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Answer stream ended unexpectedly")?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        lines.push(&chunk);
 
-        // Frames are newline-delimited; keep any partial tail for the next chunk.
-        while let Some(newline) = buffer.find('\n') {
-            let line = buffer[..newline].trim_end_matches('\r').to_string();
-            buffer.drain(..=newline);
-
+        while let Some(line) = lines.next_line() {
             if let Some(name) = line.strip_prefix("event: ") {
                 event = name.trim().to_string();
                 continue;
@@ -2331,7 +2346,7 @@ async fn read_chat_stream(
     asked_at: std::time::Instant,
 ) -> Result<StreamOutcome> {
     let mut stream = resp.bytes_stream();
-    let mut buffer = String::new();
+    let mut lines = SseLineReader::default();
     let mut answer = String::new();
     let mut citations: Vec<Citation> = Vec::new();
     let mut model: Option<String> = None;
@@ -2348,13 +2363,9 @@ async fn read_chat_stream(
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Chat stream ended unexpectedly")?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        lines.push(&chunk);
 
-        // Frames are newline-delimited; keep any partial tail for the next chunk.
-        while let Some(newline) = buffer.find('\n') {
-            let line = buffer[..newline].trim_end_matches('\r').to_string();
-            buffer.drain(..=newline);
-
+        while let Some(line) = lines.next_line() {
             if let Some(name) = line.strip_prefix("event: ") {
                 event = name.trim().to_string();
                 continue;
@@ -5058,5 +5069,22 @@ mod target_tests {
     fn the_local_label_is_the_reserved_name_users_type() {
         // `knaix use local` writes this, and every command has to route on it.
         assert_eq!(local().label(), "local");
+    }
+
+    #[test]
+    fn sse_line_reader_preserves_multibyte_utf8_split_across_chunks() {
+        let mut reader = SseLineReader::default();
+        // "café — ok\r\n" split right in the middle of both 'é' (C3 A9) and '—' (E2 80 94).
+        let full = "data: café — ok\r\n".as_bytes();
+        let split_e = full.iter().position(|&b| b == 0xC3).unwrap() + 1;
+        let split_dash = full.iter().position(|&b| b == 0xE2).unwrap() + 1;
+
+        reader.push(&full[..split_e]);
+        assert_eq!(reader.next_line(), None);
+        reader.push(&full[split_e..split_dash]);
+        assert_eq!(reader.next_line(), None);
+        reader.push(&full[split_dash..]);
+        assert_eq!(reader.next_line().as_deref(), Some("data: café — ok"));
+        assert_eq!(reader.next_line(), None);
     }
 }

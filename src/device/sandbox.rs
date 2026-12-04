@@ -112,6 +112,20 @@ pub fn unit_name() -> String {
     "knaix-rpc-server".to_string()
 }
 
+/// Quote a systemd unit property value when it contains whitespace, quotes, or
+/// backslashes so `BindPaths` / `Environment` never split on spaces in a path.
+fn systemd_quote(value: &str) -> String {
+    if !value.is_empty()
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        return value.to_string();
+    }
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
 /// `systemd-run --user` properties. Pure, so the policy is tested as text.
 pub fn systemd_properties(p: &Paths, env: &[(String, String)]) -> Vec<String> {
     let mut props = vec![
@@ -119,10 +133,22 @@ pub fn systemd_properties(p: &Paths, env: &[(String, String)]) -> Vec<String> {
         "NoNewPrivileges=yes".to_string(),
         "ProtectSystem=strict".to_string(),
         "ProtectHome=tmpfs".to_string(),
-        format!("BindReadOnlyPaths={}", p.install.display()),
-        format!("BindReadOnlyPaths={}", p.exe.display()),
-        format!("BindPaths={}", p.cache.display()),
-        format!("BindPaths={}", p.socket_dir.display()),
+        format!(
+            "BindReadOnlyPaths={}",
+            systemd_quote(&p.install.display().to_string())
+        ),
+        format!(
+            "BindReadOnlyPaths={}",
+            systemd_quote(&p.exe.display().to_string())
+        ),
+        format!(
+            "BindPaths={}",
+            systemd_quote(&p.cache.display().to_string())
+        ),
+        format!(
+            "BindPaths={}",
+            systemd_quote(&p.socket_dir.display().to_string())
+        ),
         "PrivateTmp=yes".to_string(),
         "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX".to_string(),
         "SystemCallFilter=@system-service".to_string(),
@@ -131,7 +157,10 @@ pub fn systemd_properties(p: &Paths, env: &[(String, String)]) -> Vec<String> {
         "UMask=0077".to_string(),
     ];
     for (k, v) in env {
-        props.push(format!("Environment={k}={v}"));
+        props.push(format!(
+            "Environment={}",
+            systemd_quote(&format!("{k}={v}"))
+        ));
     }
     props
 }
@@ -245,10 +274,12 @@ pub fn sandbox_exec_profile(p: &Paths) -> String {
 (allow file-read* (subpath "{install}"))
 (allow file-read* file-write* (subpath "{cache}"))
 (allow file-read-metadata)
-(deny process-exec (literal "/bin/sh") (literal "/bin/bash") (literal "/bin/zsh") (literal "/bin/dash") (literal "/bin/ksh") (literal "/bin/csh") (literal "/bin/tcsh") (literal "/usr/bin/env") (literal "/usr/bin/osascript") (literal "/usr/bin/curl") (literal "/usr/bin/nc") (literal "/usr/bin/python3") (literal "/usr/bin/perl") (literal "/usr/bin/ruby"))
+(deny process-exec)
+(allow process-exec (literal "{binary}"))
 "#,
         install = q(p.install),
         cache = q(p.cache),
+        binary = q(p.binary),
     )
 }
 
@@ -305,6 +336,13 @@ fn probe(plan: &Plan, first_inner: &str) -> bool {
             }
         }
         args.retain(|a| a != "--pipe");
+    }
+    if plan.kind == Kind::SandboxExec {
+        // The runtime profile only allows exec of rpc-server; carve out `true`
+        // for the probe itself.
+        if let Some(profile) = args.get_mut(1) {
+            profile.push_str(&format!("(allow process-exec (literal \"{truth}\"))\n"));
+        }
     }
     args.push(truth.to_string());
     runs(&plan.program, &args, &plan.env)
@@ -558,7 +596,29 @@ mod tests {
         assert!(profile.contains("(deny network*)"));
         assert!(profile.contains(r#"(allow network-inbound (local ip "localhost:*"))"#));
         assert!(!profile.contains("(allow network*)"));
-        assert!(profile.contains(r#"(literal "/bin/sh")"#));
+        assert!(profile.contains("(deny process-exec)"));
+        assert!(profile.contains(&format!(
+            r#"(allow process-exec (literal "{}"))"#,
+            f.binary.display()
+        )));
+    }
+
+    #[test]
+    fn systemd_properties_quote_paths_and_env_values_with_spaces() {
+        let f = Fixture {
+            binary: PathBuf::from("/home/my user/llama/ggml-rpc-server"),
+            install: PathBuf::from("/home/my user/llama"),
+            cache: PathBuf::from("/home/my user/cache"),
+            exe: PathBuf::from("/usr/local/bin/knaix"),
+            sockets: PathBuf::from("/run/user/1000/knaix device"),
+        };
+        let props = systemd_properties(
+            &paths(&f),
+            &[("LLAMA_CACHE".into(), "/home/my user/cache".into())],
+        );
+        assert!(props.contains(&r#"BindReadOnlyPaths="/home/my user/llama""#.to_string()));
+        assert!(props.contains(&r#"BindPaths="/home/my user/cache""#.to_string()));
+        assert!(props.contains(&r#"Environment="LLAMA_CACHE=/home/my user/cache""#.to_string()));
     }
 
     #[test]

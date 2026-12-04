@@ -194,7 +194,8 @@ pub fn load() -> Option<LocalNode> {
 
 fn save(node: &LocalNode) -> Result<()> {
     let json = serde_json::to_string_pretty(node)?;
-    std::fs::write(state_path(), json).context("Could not record the local node's details")
+    crate::fs_util::write_private(&state_path(), json.as_bytes())
+        .context("Could not record the local node's details")
 }
 
 fn clear_state() {

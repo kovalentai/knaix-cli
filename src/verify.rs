@@ -14,8 +14,6 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
-use sha2::{Digest, Sha256};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -122,31 +120,16 @@ pub fn artifact_name(slug: &str) -> String {
 
 /// SHA-256 of a file, read in chunks so a binary is never held in memory.
 pub fn digest_file(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("Could not read {} to hash it", path.display()))
-        .coded(Code::NotFound)?;
-
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 65536];
-    loop {
-        let read = file
-            .read(&mut buf)
-            .with_context(|| format!("Could not read {}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
+    if !path.exists() {
+        return Err(anyhow!("Could not read {} to hash it", path.display())).coded(Code::NotFound);
     }
-
-    Ok(format!("{:x}", hasher.finalize()))
+    crate::fs_util::sha256_file(path)
 }
 
 /// The digest published for a version and platform.
 async fn published_digest(releases: &str, version: &str, artifact: &str) -> Result<String> {
     let url = format!("{releases}/v{version}/{artifact}.sha256");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()?;
+    let client = crate::fs_util::http_client(Duration::from_secs(20))?;
 
     let response = client
         .get(&url)
@@ -231,9 +214,7 @@ fn staging_dir() -> Result<PathBuf> {
 /// Download the signature bundle for an artifact, if one was published.
 async fn fetch_bundle(releases: &str, version: &str, artifact: &str) -> Result<Option<Vec<u8>>> {
     let url = format!("{releases}/v{version}/{artifact}.cosign.bundle");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()?;
+    let client = crate::fs_util::http_client(Duration::from_secs(20))?;
 
     let response = match client.get(&url).send().await {
         Ok(r) => r,
@@ -561,6 +542,7 @@ fn conclude(checks: &[Check], version: &str, strict: bool, json: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::io::Write;
 
     fn check(name: &'static str, outcome: Outcome) -> Check {

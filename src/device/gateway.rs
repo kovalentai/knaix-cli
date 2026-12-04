@@ -33,6 +33,9 @@ pub const MAX_CONNECTIONS: usize = 16;
 pub const REFUSAL_BUDGET: u32 = 8;
 pub const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
 pub const BLOCK_FOR: Duration = Duration::from_secs(300);
+/// Upper bound on distinct peers held in the refusal table so a long-running
+/// gateway cannot grow unboundedly under address-scanning traffic.
+pub const MAX_TRACKED_PEERS: usize = 1024;
 
 /// Where rpc-server answers: a loopback port (macOS), or the Unix socket of
 /// the bridge inside its network namespace (Linux).
@@ -108,6 +111,23 @@ impl Gateway {
     fn charge(&self, ip: IpAddr) {
         let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
+        if budgets.len() >= MAX_TRACKED_PEERS && !budgets.contains_key(&ip) {
+            budgets.retain(|_, b| {
+                b.blocked_until.is_some_and(|u| u > now)
+                    || b.window_start
+                        .is_some_and(|s| now.duration_since(s) <= REFUSAL_WINDOW)
+            });
+            if budgets.len() >= MAX_TRACKED_PEERS {
+                if let Some(&evict) = budgets
+                    .iter()
+                    .find(|(_, b)| b.blocked_until.is_none_or(|u| u <= now))
+                    .or_else(|| budgets.iter().next())
+                    .map(|(k, _)| k)
+                {
+                    budgets.remove(&evict);
+                }
+            }
+        }
         let b = budgets.entry(ip).or_default();
         match b.window_start {
             Some(start) if now.duration_since(start) <= REFUSAL_WINDOW => b.refusals += 1,
@@ -241,7 +261,7 @@ impl Gateway {
                         self.pipe(socket, upstream, &remote, &what).await
                     }
                     None => {
-                        self.refuse(&mut socket, ip, &remote, "upstream_unavailable")
+                        self.refuse_uncharged(&mut socket, &remote, "upstream_unavailable")
                             .await
                     }
                 }
@@ -258,13 +278,13 @@ impl Gateway {
                 match connected {
                     Some(upstream) => self.pipe(socket, upstream, &remote, &what).await,
                     None => {
-                        self.refuse(&mut socket, ip, &remote, "upstream_unavailable")
+                        self.refuse_uncharged(&mut socket, &remote, "upstream_unavailable")
                             .await
                     }
                 }
             }
             _ => {
-                self.refuse(&mut socket, ip, &remote, "upstream_unavailable")
+                self.refuse_uncharged(&mut socket, &remote, "upstream_unavailable")
                     .await
             }
         }
@@ -292,6 +312,14 @@ impl Gateway {
 
     async fn refuse(&self, socket: &mut TcpStream, ip: IpAddr, remote: &str, reason: &str) {
         self.charge(ip);
+        self.refuse_uncharged(socket, remote, reason).await;
+    }
+
+    /// Answer `NO refused` without charging the peer's refusal budget. Used
+    /// after ticket and tailnet checks have already succeeded (for example,
+    /// while rpc-server is restarting) so a legitimate coordinator is not
+    /// locked out for retrying.
+    async fn refuse_uncharged(&self, socket: &mut TcpStream, remote: &str, reason: &str) {
         self.log(&format!("refused {remote}: {reason}"));
         // Deliberately vague on the wire.
         let _ = socket.write_all(b"NO refused\n").await;
@@ -510,13 +538,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rpc_server_down_is_a_refusal_not_an_ok() {
-        let (addr, _) = gateway(0).await;
-        let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(format!("KVRPC/1 {}\n", any_peer_ticket()).as_bytes())
-            .await
-            .unwrap();
-        assert_eq!(first_line(&mut s).await, "NO refused\n");
+    async fn rpc_server_down_is_a_refusal_not_an_ok_and_does_not_block_the_coordinator() {
+        let (addr, g) = gateway(0).await;
+        for _ in 0..=REFUSAL_BUDGET {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("KVRPC/1 {}\n", any_peer_ticket()).as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(first_line(&mut s).await, "NO refused\n");
+        }
+        assert!(!g.blocked("127.0.0.1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn refusal_table_stays_bounded_under_many_distinct_peers() {
+        let (_, g) = gateway(0).await;
+        for i in 0..(MAX_TRACKED_PEERS as u32 + 64) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x6440_0000 + i));
+            g.charge(ip);
+        }
+        let len = g.budgets.lock().unwrap().len();
+        assert!(len <= MAX_TRACKED_PEERS, "budgets grew to {len}");
     }
 
     #[tokio::test]

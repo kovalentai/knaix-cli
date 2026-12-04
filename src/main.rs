@@ -6,6 +6,7 @@ mod device;
 mod diagnostics;
 mod doctor;
 mod exit;
+mod fs_util;
 mod hardware;
 mod local;
 mod login;
