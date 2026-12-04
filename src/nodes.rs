@@ -2825,6 +2825,121 @@ pub async fn upload_single_file(
     }
 }
 
+/// Streams `{"instance_id":...,"filename":...,"content_base64":"<base64>"}`
+/// directly from `file` in 48 KiB chunks so peak memory stays ~64 KiB regardless
+/// of file size instead of holding raw bytes, base64 text, and serialized JSON
+/// simultaneously.
+fn stream_local_ingest_body(
+    instance_id: &str,
+    file_name: &str,
+    file: File,
+    file_size: u64,
+    progress: Option<ProgressBar>,
+) -> Result<(reqwest::Body, u64)> {
+    use tokio::io::AsyncReadExt;
+
+    let id_json = serde_json::to_string(instance_id)?;
+    let name_json = serde_json::to_string(file_name)?;
+    let prefix = format!(r#"{{"instance_id":{id_json},"filename":{name_json},"content_base64":""#);
+    // Standard padded base64 expands every 3-byte group (rounded up) to 4 bytes,
+    // plus 2 bytes for the closing `"}`. Setting Content-Length keeps the body
+    // streamed without requiring chunked transfer encoding.
+    let content_length = prefix.len() as u64 + file_size.div_ceil(3) * 4 + 2;
+
+    // Divisible by 3 so every non-final chunk encodes without `=` padding.
+    const CHUNK_SIZE: usize = 48 * 1024;
+
+    enum State {
+        Prefix {
+            prefix: String,
+            file: File,
+            progress: Option<ProgressBar>,
+        },
+        Body {
+            file: File,
+            buf: Vec<u8>,
+            carry: [u8; 2],
+            carry_len: usize,
+            progress: Option<ProgressBar>,
+        },
+        Done,
+    }
+
+    let stream = futures_util::stream::unfold(
+        State::Prefix {
+            prefix,
+            file,
+            progress,
+        },
+        |state| async move {
+            match state {
+                State::Prefix {
+                    prefix,
+                    file,
+                    progress,
+                } => Some((
+                    Ok::<Vec<u8>, std::io::Error>(prefix.into_bytes()),
+                    State::Body {
+                        file,
+                        buf: vec![0u8; CHUNK_SIZE + 2],
+                        carry: [0u8; 2],
+                        carry_len: 0,
+                        progress,
+                    },
+                )),
+                State::Body {
+                    mut file,
+                    mut buf,
+                    mut carry,
+                    mut carry_len,
+                    progress,
+                } => loop {
+                    buf[..carry_len].copy_from_slice(&carry[..carry_len]);
+                    match file.read(&mut buf[carry_len..]).await {
+                        Ok(0) => {
+                            let mut tail = if carry_len > 0 {
+                                BASE64.encode(&carry[..carry_len]).into_bytes()
+                            } else {
+                                Vec::with_capacity(2)
+                            };
+                            tail.extend_from_slice(br#""}"#);
+                            return Some((Ok(tail), State::Done));
+                        }
+                        Ok(n) => {
+                            if let Some(pb) = &progress {
+                                pb.inc(n as u64);
+                            }
+                            let total = carry_len + n;
+                            let usable = (total / 3) * 3;
+                            let rem = total - usable;
+                            carry[..rem].copy_from_slice(&buf[usable..total]);
+                            carry_len = rem;
+                            if usable == 0 {
+                                continue;
+                            }
+                            let encoded = BASE64.encode(&buf[..usable]).into_bytes();
+                            return Some((
+                                Ok(encoded),
+                                State::Body {
+                                    file,
+                                    buf,
+                                    carry,
+                                    carry_len,
+                                    progress,
+                                },
+                            ));
+                        }
+                        Err(e) => return Some((Err(e), State::Done)),
+                    }
+                },
+                State::Done => None,
+            }
+        },
+    );
+
+    Ok((reqwest::Body::wrap_stream(stream), content_length))
+}
+
 /// Send one file to the local node, which parses, chunks and embeds it itself.
 ///
 /// The bytes go as base64 in a JSON body rather than multipart: the node's
@@ -2838,30 +2953,54 @@ async fn upload_local(
     path: &Path,
     file_name: &str,
 ) -> Result<u64> {
-    let bytes = tokio::fs::read(path)
+    let file_size = tokio::fs::metadata(path)
         .await
-        .context("Could not read the file")?;
+        .context("Could not read file metadata")?
+        .len();
     ctx.info(&format!(
         "\n  {} {} ({})",
         "Ingesting".cyan(),
         file_name.bold().white(),
-        format_file_size(bytes.len() as u64).dimmed()
+        format_file_size(file_size).dimmed()
     ));
 
-    let encoded = BASE64.encode(&bytes);
-    let resp = ctx
+    let pb = ctx.progress_bar(file_size);
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template(
+                "  {spinner:.cyan} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})",
+            )
+            .unwrap()
+            .progress_chars("=>-"),
+    );
+    pb.enable_steady_tick(Duration::from_millis(100));
+
+    let file = File::open(path).await.context("Could not read the file")?;
+    let (body, content_length) =
+        stream_local_ingest_body(instance_id, file_name, file, file_size, Some(pb.clone()))?;
+
+    let resp = match ctx
         .client
         .post(format!("{}/api/kb/ingest", base))
         // Parsing and embedding a large document can outlast the default.
         .timeout(Duration::from_secs(600))
-        .json(&serde_json::json!({
-            "instance_id": instance_id,
-            "content_base64": encoded,
-            "filename": file_name,
-        }))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::CONTENT_LENGTH, content_length)
+        .body(body)
         .send()
         .await
-        .context("Could not reach the local node. Is it running? Try 'knaix local status'.")?;
+    {
+        Ok(r) => {
+            pb.finish_and_clear();
+            r
+        }
+        Err(e) => {
+            pb.finish_and_clear();
+            return Err(e).context(
+                "Could not reach the local node. Is it running? Try 'knaix local status'.",
+            );
+        }
+    };
 
     let status = resp.status();
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -3556,17 +3695,21 @@ pub async fn save_note(target: &Target, fact: &str) -> Result<PathBuf> {
 pub async fn ingest_note(ctx: &KnaixContext, target: &Target, path: &Path) -> Result<()> {
     match target {
         Target::Local { base, instance_id } => {
-            let bytes = tokio::fs::read(path)
+            let file_size = tokio::fs::metadata(path)
+                .await
+                .context("Could not read the notes file")?
+                .len();
+            let file = File::open(path)
                 .await
                 .context("Could not read the notes file")?;
+            let (body, content_length) =
+                stream_local_ingest_body(instance_id, NOTES_FILE, file, file_size, None)?;
             let resp = ctx
                 .client
                 .post(format!("{}/api/kb/ingest", base))
-                .json(&serde_json::json!({
-                    "instance_id": instance_id,
-                    "content_base64": BASE64.encode(&bytes),
-                    "filename": NOTES_FILE,
-                }))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::CONTENT_LENGTH, content_length)
+                .body(body)
                 .send()
                 .await
                 .context("Could not reach the local node")?;
@@ -3611,7 +3754,7 @@ pub async fn upload_single_file_silent(
 
     let form = multipart::Form::new().part("file", part);
     let url = format!("{}/api/knowledge/{}/documents", config.api_url, node_id);
-    let client = reqwest::Client::new();
+    let client = crate::fs_util::http_client(Duration::from_secs(600))?;
 
     let resp = client
         .post(&url)
@@ -5086,5 +5229,51 @@ mod target_tests {
         reader.push(&full[split_dash..]);
         assert_eq!(reader.next_line().as_deref(), Some("data: café — ok"));
         assert_eq!(reader.next_line(), None);
+    }
+
+    #[tokio::test]
+    async fn stream_local_ingest_body_encodes_all_sizes_and_escapes_fields() {
+        use axum::{routing::post, Router};
+        use std::sync::{Arc, Mutex};
+
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = received.clone();
+        let app = Router::new().route(
+            "/api/kb/ingest",
+            post(
+                move |axum::Json(v): axum::Json<serde_json::Value>| async move {
+                    sink.lock().unwrap().push(v);
+                    axum::Json(serde_json::json!({ "chunkCount": 1, "embeddingProvider": "local" }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let home = crate::config::ScratchHome::new();
+        let ctx = KnaixContext {
+            config: crate::config::Config::default(),
+            client: reqwest::Client::new(),
+            output_format: "text".into(),
+            quiet: true,
+        };
+
+        for (idx, len) in [0usize, 1, 2, 3, 4, 120_001].into_iter().enumerate() {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let path = home.0.join(format!("doc-{idx}.bin"));
+            std::fs::write(&path, &data).unwrap();
+            let name = format!("quote\"slash\\doc-{idx}.bin");
+            upload_local(&ctx, &base, "inst\"1", &path, &name)
+                .await
+                .unwrap();
+
+            let captured = received.lock().unwrap().pop().unwrap();
+            assert_eq!(captured["instance_id"], "inst\"1");
+            assert_eq!(captured["filename"], name);
+            let b64 = captured["content_base64"].as_str().unwrap();
+            let decoded = BASE64.decode(b64).unwrap();
+            assert_eq!(decoded, data, "mismatch for len={len}");
+        }
     }
 }
