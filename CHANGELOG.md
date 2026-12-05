@@ -2,6 +2,23 @@
 
 All notable changes to the Knaix CLI will be documented in this file.
 
+## [0.8.0] - 2026-12-05
+
+This release turns `knaix` into a complete daily workstation CLI for Private AI Infrastructure: direct knowledge-base search (`knaix search` and REPL `/search`), live directory sync (`knaix watch`), multi-environment contexts (`knaix context` and `knaix whoami`), live A2A mesh telemetry (`knaix trace`), pre-upload secret protection, and enterprise custom CA support (`KNAIX_CA_CERT`). Nothing is removed or renamed, so existing scripts need no changes before upgrading.
+
+### Added
+
+- **`knaix search <query>` (and `/search <query>` in `knaix repl`) searches a node's knowledge base directly without waiting for LLM synthesis.** Hosted nodes call `POST /api/knowledge/:instanceId/search`; local nodes stop after the initial `meta` SSE frame lands. Supports `-n/--node-id`, `-k` (`1..=50`), `-d/--doc` (repeatable), `--min-score`, `--full`, `--no-rerank`, `-` for stdin, and `-o json`.
+- **`knaix watch <dir>` continuously syncs created and modified documents into a node.** Walks the directory through `UploadFilter` (pruning `node_modules`/`.git`/build directories and respecting `.knaix.toml` globs) and the pre-upload secret guard, re-ingesting changed files with replacement by default (`--no-replace` to keep copies). Supports `--no-initial`, `--interval <SECS>`, `--include`, `--exclude`, `--all`, `--allow-secrets`, and `--dry-run`.
+- **`knaix context` manages named environment profiles (`prod`, `staging`, `local`), paired with `knaix whoami`.** `knaix context add|list|current|use|rm` snapshots the live session, default node, and CA cert when switching between environments, and `KNAIX_CONTEXT=<name>` overrides the active context for one invocation. `knaix whoami` prints the active user, context, API URL, auth source, default node, and CA bundle (with `-o json`), exiting 3 when logged out.
+- **`knaix trace` inspects recent A2A mesh telemetry traces or streams them live over Server-Sent Events (`-f/--follow`).** Supports `-n/--node` (source or target), `--action`, `--limit`, `--no-replay`, and `-o json` (JSON object for snapshots, NDJSON lines for `--follow`).
+- **Enterprise internal-PKI support via `KNAIX_CA_CERT` and `knaix config --ca-cert <PATH>`.** Every HTTP and SSE client loads the configured PEM root bundle and fails closed when missing, empty, or invalid PEM. `knaix config --clear-ca-cert` removes it, `knaix doctor` validates it, and `knaix report` redacts the path.
+
+### Security
+
+- **Pre-upload secret and sensitive-file guard on `knaix upload`, `knaix watch`, and piped stdin (`-`).** Blocks `.env`/`.env.*` (excluding `.env.example`/`.env.sample`/`.env.template`), SSH private keys, `.npmrc`/`.netrc`/`credentials.json`, private-key/keystore extensions, and files whose contents match high-confidence secret patterns (PEM private keys, AWS access keys, GitHub tokens, Kovalent `kvk_`/`kvd_` tokens, Tailscale `tskey-` keys, and live API secret keys). Directory uploads and watches skip blocked files; single-file and stdin uploads refuse with exit code 6 (`Denied`). Pass `--allow-secrets` to override explicitly.
+- **`knaix report` redacts secrets, usernames, CA paths, and non-default API hosts across all saved `knaix context` profiles.**
+
 ## [0.7.1] - 2026-12-04
 
 This release adds verified self-updates (`knaix update`), hardens the device sandbox, gateway, login callback, and config persistence, streams local document uploads in constant memory, and clears two dependency advisories. Nothing is removed or renamed, so scripts and existing workflows need no changes before upgrading.
