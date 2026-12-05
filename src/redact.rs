@@ -186,6 +186,27 @@ impl Scrubber {
                 s.add(Some(n), hashed(n));
             }
         }
+        for profile in c.contexts.values() {
+            s.add(profile.token.as_deref(), "<token removed>".to_string());
+            if let Some(u) = profile.username.as_deref() {
+                s.add(Some(u), hashed(u));
+            }
+            if let Some(ca) = profile.ca_cert.as_deref() {
+                s.add(Some(ca), "<ca-cert path removed>".to_string());
+            }
+            if profile.api_url != PUBLIC_API_URL {
+                if let Some(host) = url::Url::parse(&profile.api_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                {
+                    let loopback =
+                        matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+                    if !loopback {
+                        s.add(Some(&host), "<host removed>".to_string());
+                    }
+                }
+            }
+        }
 
         if let Some(node) = crate::local::load() {
             s.add(Some(&node.instance_id), hashed(&node.instance_id));
