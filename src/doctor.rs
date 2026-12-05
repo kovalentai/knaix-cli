@@ -157,6 +157,9 @@ pub async fn collect(ctx: &KnaixContext, node_flag: Option<String>) -> Vec<Check
     checks.push(check_cli());
     checks.push(project_check);
     checks.push(check_api_url(ctx));
+    if let Some(ca_check) = check_ca_cert(ctx) {
+        checks.push(ca_check);
+    }
 
     let control_plane = check_control_plane(ctx, &intent).await;
     let reached_control_plane = control_plane.health == Health::Ok;
@@ -273,6 +276,32 @@ fn check_api_url(ctx: &KnaixContext) -> Check {
                 "config --api-url https://api.kovalentai.com",
             )),
         ),
+    }
+}
+
+fn check_ca_cert(ctx: &KnaixContext) -> Option<Check> {
+    let path = ctx.config.ca_cert.as_deref()?;
+    match crate::fs_util::load_extra_ca_certs(std::path::Path::new(path)) {
+        Ok(certs) => Some(Check::ok(
+            "ca cert",
+            format!(
+                "{} ({} certificate{})",
+                path,
+                certs.len(),
+                if certs.len() == 1 { "" } else { "s" }
+            ),
+        )),
+        Err(err) => Some(Check::fail(
+            "ca cert",
+            Code::Precondition,
+            format!("{err}"),
+            Some(format!(
+                "point {} or {} at a valid PEM bundle, or run {}",
+                "KNAIX_CA_CERT".cyan(),
+                crate::brand::cmd("config --ca-cert <path>"),
+                crate::brand::cmd("config --clear-ca-cert")
+            )),
+        )),
     }
 }
 
@@ -688,6 +717,21 @@ mod tests {
             check(Health::Fail(Code::Unavailable)),
         ];
         assert_eq!(first_failure(&checks), Some(Code::Auth));
+    }
+
+    #[test]
+    fn check_ca_cert_is_omitted_when_unset_and_fails_closed_when_missing() {
+        let mut ctx = KnaixContext {
+            config: crate::config::Config::default(),
+            client: reqwest::Client::new(),
+            output_format: "text".into(),
+            quiet: true,
+        };
+        assert!(check_ca_cert(&ctx).is_none());
+
+        ctx.config.ca_cert = Some("/no/such/root-ca.pem".into());
+        let c = check_ca_cert(&ctx).unwrap();
+        assert_eq!(c.health, Health::Fail(Code::Precondition));
     }
 
     /// Warnings are for things that do not stop a node answering, so a run that

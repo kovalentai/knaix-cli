@@ -276,11 +276,19 @@ enum Commands {
     /// Show who is logged in, the default node, and the local node's state
     Status,
 
-    /// Show or change the API URL the CLI talks to
+    /// Show or change CLI configuration (API URL and optional custom CA bundle)
     Config {
         /// Set the API URL instead of showing it
         #[clap(long)]
         api_url: Option<String>,
+
+        /// Path to a PEM CA certificate bundle for internal/enterprise PKI
+        #[clap(long, conflicts_with = "clear_ca_cert")]
+        ca_cert: Option<String>,
+
+        /// Remove the saved custom CA certificate bundle path
+        #[clap(long)]
+        clear_ca_cert: bool,
     },
 
     /// Show a node's health and latency
@@ -1245,30 +1253,68 @@ async fn run() -> Result<()> {
             }
             println!("{table}\n");
         }
-        Commands::Config { api_url } => {
-            if let Some(url) = api_url {
+        Commands::Config {
+            api_url,
+            ca_cert,
+            clear_ca_cert,
+        } => {
+            if api_url.is_some() || ca_cert.is_some() || clear_ca_cert {
                 let mut stored = config::load_stored_config();
-                stored.api_url = url.clone();
+                if let Some(ref url) = api_url {
+                    stored.api_url = url.clone();
+                }
+                if let Some(ref path) = ca_cert {
+                    crate::fs_util::load_extra_ca_certs(std::path::Path::new(path))
+                        .coded(exit::Code::Precondition)?;
+                    stored.ca_cert = Some(path.clone());
+                }
+                if clear_ca_cert {
+                    stored.ca_cert = None;
+                }
                 config::save_config(&stored)?;
                 if ctx.output_format == "json" {
-                    let v = serde_json::json!({ "apiUrl": url });
+                    let mut v = serde_json::json!({ "apiUrl": stored.api_url });
+                    if let Some(ref ca) = stored.ca_cert {
+                        v["caCert"] = serde_json::Value::String(ca.clone());
+                    }
                     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
                 } else {
-                    ctx.info(&format!(
-                        "{} Updated API URL to {}",
-                        "Info:".blue(),
-                        url.bold()
-                    ));
+                    if let Some(ref url) = api_url {
+                        ctx.info(&format!(
+                            "{} Updated API URL to {}",
+                            "Info:".blue(),
+                            url.bold()
+                        ));
+                    }
+                    if let Some(ref path) = ca_cert {
+                        ctx.info(&format!(
+                            "{} Updated CA certificate bundle to {}",
+                            "Info:".blue(),
+                            path.bold()
+                        ));
+                    }
+                    if clear_ca_cert {
+                        ctx.info(&format!(
+                            "{} Cleared custom CA certificate bundle.",
+                            "Info:".blue()
+                        ));
+                    }
                 }
             } else {
-                // Report the URL requests actually go to, overrides included.
+                // Report the URL and CA bundle requests actually go to, overrides included.
                 let config = config::load_config();
                 if ctx.output_format == "json" {
-                    let v = serde_json::json!({ "apiUrl": config.api_url });
+                    let mut v = serde_json::json!({ "apiUrl": config.api_url });
+                    if let Some(ref ca) = config.ca_cert {
+                        v["caCert"] = serde_json::Value::String(ca.clone());
+                    }
                     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
                 } else {
                     println!("\n{}", "Current Configuration:".bold().underline());
                     println!("  API URL: {}", config.api_url.cyan());
+                    if let Some(ref ca) = config.ca_cert {
+                        println!("  CA Cert: {}", ca.cyan());
+                    }
                 }
             }
         }

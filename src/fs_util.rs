@@ -83,16 +83,49 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex_encode(&hasher.finalize()))
 }
 
-/// Build an HTTP client with consistent timeout, keepalive, and User-Agent.
+/// Parse one or more PEM-encoded root CA certificates from `path`.
+/// Fails closed if the file is unreadable, empty, or contains invalid PEM.
+pub fn load_extra_ca_certs(path: &Path) -> Result<Vec<reqwest::Certificate>> {
+    let pem = fs::read(path)
+        .with_context(|| format!("Could not read CA certificate bundle at {}", path.display()))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).with_context(|| {
+        format!(
+            "CA certificate bundle at {} is not valid PEM",
+            path.display()
+        )
+    })?;
+    if certs.is_empty() {
+        anyhow::bail!(
+            "CA certificate bundle at {} contains no certificates",
+            path.display()
+        );
+    }
+    Ok(certs)
+}
+
+/// Build an HTTP client with consistent timeout, keepalive, User-Agent, and an
+/// optional custom PEM CA bundle (from `KNAIX_CA_CERT` or `config.json`).
 pub fn http_client(timeout: Duration) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    let ca = crate::config::load_config().ca_cert;
+    http_client_with_ca(timeout, ca.as_deref().map(Path::new))
+}
+
+/// Build an HTTP client with an explicit optional CA certificate bundle path.
+pub fn http_client_with_ca(timeout: Duration, ca_cert: Option<&Path>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Some(Duration::from_secs(15)))
-        .user_agent(concat!("knaix/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("Could not start the HTTP client")
+        .user_agent(concat!("knaix/", env!("CARGO_PKG_VERSION")));
+
+    if let Some(path) = ca_cert {
+        for cert in load_extra_ca_certs(path)? {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+
+    builder.build().context("Could not start the HTTP client")
 }
 
 #[cfg(test)]
@@ -139,5 +172,23 @@ mod tests {
             sha256_file(&file).unwrap(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn http_client_with_ca_fails_closed_on_missing_empty_or_invalid_pem() {
+        let home = ScratchHome::new();
+        let missing = home.0.join("does-not-exist.pem");
+        assert!(http_client_with_ca(Duration::from_secs(5), Some(&missing)).is_err());
+
+        let empty = home.0.join("empty.pem");
+        fs::write(&empty, b"").unwrap();
+        assert!(http_client_with_ca(Duration::from_secs(5), Some(&empty)).is_err());
+
+        let invalid = home.0.join("bad.pem");
+        fs::write(&invalid, b"not a pem certificate").unwrap();
+        assert!(http_client_with_ca(Duration::from_secs(5), Some(&invalid)).is_err());
+
+        // Without a custom CA path, client builds normally.
+        assert!(http_client_with_ca(Duration::from_secs(5), None).is_ok());
     }
 }
