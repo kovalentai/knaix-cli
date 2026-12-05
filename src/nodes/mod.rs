@@ -24,6 +24,7 @@ mod documents;
 mod memory;
 mod search;
 mod upload;
+mod watch;
 
 use chat::find_source;
 #[cfg(test)]
@@ -54,6 +55,7 @@ use upload::stream_local_ingest_body;
 #[cfg(test)]
 use upload::upload_local;
 pub use upload::{plan_upload, report_plan, upload, upload_single_file, UploadOptions};
+pub use watch::{watch, WatchOptions};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]

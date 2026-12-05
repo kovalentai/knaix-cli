@@ -313,6 +313,7 @@ pub struct UploadSummary {
 
 /// How an upload chooses files. Not whether it sends them: that is decided
 /// before this is built, because planning needs no node and sending does.
+#[derive(Debug, Clone)]
 pub struct UploadOptions {
     pub include: Vec<String>,
     pub exclude: Vec<String>,

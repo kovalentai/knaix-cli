@@ -253,6 +253,48 @@ enum Commands {
         dry_run: bool,
     },
 
+    /// Watch a directory and automatically sync changed documents into a node
+    Watch {
+        /// Directory to watch
+        dir: String,
+
+        /// The node to sync into (falls back to the default)
+        #[clap(short = 'n', long = "node-id")]
+        node_id: Option<String>,
+
+        /// Only watch files matching these glob patterns (repeatable)
+        #[clap(long)]
+        include: Vec<String>,
+
+        /// Skip files matching these glob patterns (repeatable)
+        #[clap(long)]
+        exclude: Vec<String>,
+
+        /// Watch everything, including build directories and unsupported types
+        #[clap(long)]
+        all: bool,
+
+        /// Allow syncing sensitive filenames and files whose contents match secret patterns
+        #[clap(long)]
+        allow_secrets: bool,
+
+        /// Skip the initial sync and only ingest files that change from now on
+        #[clap(long)]
+        no_initial: bool,
+
+        /// Add new copies instead of replacing existing documents with the same name
+        #[clap(long)]
+        no_replace: bool,
+
+        /// Poll interval in seconds (default 2)
+        #[clap(long, default_value_t = 2, value_name = "SECS")]
+        interval: u64,
+
+        /// Report changes that would be synced without uploading anything
+        #[clap(long)]
+        dry_run: bool,
+    },
+
     /// Print a document's contents
     ///
     /// Takes the name shown by 'knaix ls', or a document id. The text is
@@ -1169,6 +1211,37 @@ async fn run() -> Result<()> {
                 } else if let Some(target) = nodes::resolve_target(&ctx, node_id.clone()).await? {
                     nodes::upload(&ctx, &target, &file_path, plan, replace).await?;
                 }
+            }
+        }
+        Commands::Watch {
+            dir,
+            node_id,
+            include,
+            exclude,
+            all,
+            allow_secrets,
+            no_initial,
+            no_replace,
+            interval,
+            dry_run,
+        } => {
+            let node_id = project_node(node_id, project.as_ref());
+            let opts = nodes::WatchOptions {
+                upload: nodes::UploadOptions {
+                    include: project_globs(include, project.as_ref().map(|p| &p.upload.include)),
+                    exclude: project_globs(exclude, project.as_ref().map(|p| &p.upload.exclude)),
+                    all,
+                    allow_secrets,
+                },
+                initial_sync: !no_initial,
+                replace: !no_replace,
+                interval: std::time::Duration::from_secs(interval),
+                dry_run,
+            };
+            if dry_run {
+                nodes::watch(&ctx, None, &dir, &opts).await?;
+            } else if let Some(target) = nodes::resolve_target(&ctx, node_id).await? {
+                nodes::watch(&ctx, Some(&target), &dir, &opts).await?;
             }
         }
         Commands::Init {
