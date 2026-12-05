@@ -12,7 +12,135 @@
 
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::io::Read;
 use std::path::Path;
+
+/// Maximum bytes read from one file when scanning for embedded secrets.
+const SECRET_SCAN_LIMIT: u64 = 1024 * 1024;
+
+/// Filenames that hold credentials or private keys rather than documentation.
+const SENSITIVE_FILENAMES: &[&str] = &[
+    ".env",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    ".npmrc",
+    ".netrc",
+    ".pypirc",
+    ".pgpass",
+    ".htpasswd",
+    "credentials.json",
+    "service-account.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "kubeconfig",
+];
+
+/// Extensions that hold private keys or keystores.
+const SENSITIVE_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "jks", "keystore", "kdbx"];
+
+/// Whether a filename or extension indicates a credential or private key file.
+pub fn is_sensitive_filename(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if SENSITIVE_FILENAMES.contains(&name.as_str()) {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix(".env.") {
+        return !matches!(rest, "example" | "sample" | "template");
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    SENSITIVE_EXTENSIONS.contains(&ext.as_str())
+}
+
+fn has_token_after(haystack: &str, prefix: &str, min_len: usize, valid: fn(u8) -> bool) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(prefix) {
+        let after = start + pos + prefix.len();
+        let rest = &haystack[after..];
+        let run = rest.bytes().take_while(|&b| valid(b)).count();
+        if run >= min_len {
+            let token = &rest[..run];
+            // Ignore documentation placeholders like `kvk_YOUR_API_KEY`.
+            if !token.to_ascii_uppercase().contains("YOUR_")
+                && !token.to_ascii_uppercase().contains("EXAMPLE")
+            {
+                return true;
+            }
+        }
+        start = after;
+    }
+    false
+}
+
+/// Scan raw bytes for high-confidence secret patterns (private keys, cloud and
+/// VCS tokens, Kovalent API/device tokens, Tailscale keys). Binary files with
+/// NUL bytes in their header are skipped.
+pub fn detect_secret_in_bytes(bytes: &[u8]) -> Option<&'static str> {
+    let header_len = bytes.len().min(8192);
+    if bytes[..header_len].contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return Some("a private key");
+    }
+    for prefix in ["AKIA", "ASIA"] {
+        if has_token_after(&text, prefix, 16, |b| {
+            b.is_ascii_uppercase() || b.is_ascii_digit()
+        }) {
+            return Some("an AWS access key");
+        }
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+        if has_token_after(&text, prefix, 20, |b| {
+            b.is_ascii_alphanumeric() || b == b'_'
+        }) {
+            return Some("a GitHub token");
+        }
+    }
+    for prefix in ["kvk_", "kvd_"] {
+        if has_token_after(&text, prefix, 16, |b| {
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+        }) {
+            return Some("a Kovalent token");
+        }
+    }
+    for prefix in ["tskey-auth-", "tskey-api-"] {
+        if has_token_after(&text, prefix, 10, |b| {
+            b.is_ascii_alphanumeric() || b == b'-'
+        }) {
+            return Some("a Tailscale key");
+        }
+    }
+    for prefix in ["sk-proj-", "sk-ant-", "sk_live_"] {
+        if has_token_after(&text, prefix, 16, |b| {
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+        }) {
+            return Some("an API secret key");
+        }
+    }
+    None
+}
+
+/// Read up to 1 MiB of `path` and scan for high-confidence secret patterns.
+pub fn scan_file_for_secrets(path: &Path) -> Option<&'static str> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(SECRET_SCAN_LIMIT).read_to_end(&mut buf).ok()?;
+    detect_secret_in_bytes(&buf)
+}
 
 /// Directory names that are never a tenant's documents. Matched by name at any
 /// depth, so a nested `node_modules` is skipped too.
@@ -56,6 +184,10 @@ pub enum SkipReason {
     Excluded,
     /// Nothing to embed.
     Empty,
+    /// Filename or extension indicates credentials or a private key.
+    SensitiveFile,
+    /// File contents matched a high-confidence secret pattern.
+    ContainsSecret,
 }
 
 impl SkipReason {
@@ -65,6 +197,10 @@ impl SkipReason {
             SkipReason::NotIncluded => "did not match --include",
             SkipReason::Excluded => "matched --exclude",
             SkipReason::Empty => "empty file",
+            SkipReason::SensitiveFile => "sensitive file (pass --allow-secrets to override)",
+            SkipReason::ContainsSecret => {
+                "appears to contain a secret (pass --allow-secrets to override)"
+            }
         }
     }
 }
@@ -76,6 +212,8 @@ pub struct UploadFilter {
     /// Send every readable file, whatever its extension, and walk directories
     /// normally skipped. For the caller who means it.
     all: bool,
+    /// Permit sensitive filenames (e.g. `.env`, `*.key`) to be ingested.
+    allow_secrets: bool,
 }
 
 impl UploadFilter {
@@ -84,7 +222,13 @@ impl UploadFilter {
             include: build_globs(include).context("invalid --include pattern")?,
             exclude: build_globs(exclude).context("invalid --exclude pattern")?,
             all,
+            allow_secrets: false,
         })
+    }
+
+    pub fn with_allow_secrets(mut self, allow: bool) -> Self {
+        self.allow_secrets = allow;
+        self
     }
 
     /// Whether to descend into a directory. Checked during the walk rather than
@@ -100,6 +244,12 @@ impl UploadFilter {
     pub fn verdict(&self, relative: &Path, size: u64) -> Option<SkipReason> {
         if size == 0 {
             return Some(SkipReason::Empty);
+        }
+
+        // Guard sensitive files even under --all or --include unless explicitly
+        // overridden with --allow-secrets.
+        if !self.allow_secrets && is_sensitive_filename(relative) {
+            return Some(SkipReason::SensitiveFile);
         }
 
         // An explicit --exclude always wins: it is the most specific thing the
@@ -254,5 +404,79 @@ mod tests {
         // Silently matching nothing would look like an empty directory.
         let err = UploadFilter::new(&[], &["[".to_string()], false).unwrap_err();
         assert!(err.to_string().contains("--exclude"), "{err}");
+    }
+
+    #[test]
+    fn sensitive_filenames_are_blocked_even_with_all_unless_overridden() {
+        let f = filter(&[], &[], true);
+        for name in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "secrets/server.pem",
+            "tls.key",
+            "id_ed25519",
+            "credentials.json",
+            ".npmrc",
+        ] {
+            assert_eq!(
+                f.verdict(&PathBuf::from(name), 64),
+                Some(SkipReason::SensitiveFile),
+                "{name} should be blocked"
+            );
+        }
+        // Templates and public keys are safe.
+        assert_eq!(f.verdict(&PathBuf::from(".env.example"), 64), None);
+        assert_eq!(f.verdict(&PathBuf::from("id_ed25519.pub"), 64), None);
+
+        let allowed = f.with_allow_secrets(true);
+        assert_eq!(allowed.verdict(&PathBuf::from(".env"), 64), None);
+    }
+
+    #[test]
+    fn secret_content_scanner_detects_keys_and_ignores_placeholders_and_binaries() {
+        let pem = concat!("-----BEGIN ", "RSA PRIVATE KEY-----\nMIIE...");
+        assert_eq!(
+            detect_secret_in_bytes(pem.as_bytes()),
+            Some("a private key")
+        );
+
+        let aws = concat!("aws_key = AKIA", "0000000000000000");
+        assert_eq!(
+            detect_secret_in_bytes(aws.as_bytes()),
+            Some("an AWS access key")
+        );
+
+        let gh = concat!("token: ghp_", "000000000000000000000000000000000000");
+        assert_eq!(
+            detect_secret_in_bytes(gh.as_bytes()),
+            Some("a GitHub token")
+        );
+
+        let kvk = concat!("Bearer kvk_", "00000000000000000000");
+        assert_eq!(
+            detect_secret_in_bytes(kvk.as_bytes()),
+            Some("a Kovalent token")
+        );
+
+        let ts = concat!("tskey-", "auth-000000000000");
+        assert_eq!(
+            detect_secret_in_bytes(ts.as_bytes()),
+            Some("a Tailscale key")
+        );
+
+        // Placeholders in docs and binary files (NUL byte) must not trigger.
+        assert_eq!(
+            detect_secret_in_bytes(b"Authorization: Bearer kvk_YOUR_API_KEY"),
+            None
+        );
+        assert_eq!(
+            detect_secret_in_bytes(concat!("\x00binary AKIA", "0000000000000000").as_bytes()),
+            None
+        );
+        assert_eq!(
+            detect_secret_in_bytes(b"Ordinary architecture documentation."),
+            None
+        );
     }
 }
