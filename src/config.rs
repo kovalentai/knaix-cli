@@ -1,9 +1,24 @@
 use anyhow::{Context, Result};
 use home::home_dir;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+
+/// A named environment profile managed by `knaix context`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ContextProfile {
+    pub api_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<String>,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
@@ -17,8 +32,14 @@ pub struct Config {
     #[serde(default)]
     pub latest_known_version: Option<String>,
     /// Optional path to a PEM CA certificate bundle for internal/enterprise PKI.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert: Option<String>,
+    /// Currently active context name, when contexts are in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_context: Option<String>,
+    /// Saved named environments (`prod`, `staging`, `local`, etc.).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contexts: BTreeMap<String, ContextProfile>,
 }
 
 /// Written by hand rather than derived. A derived `Default` gives `api_url` an
@@ -36,7 +57,31 @@ impl Default for Config {
             last_update_check: None,
             latest_known_version: None,
             ca_cert: None,
+            active_context: None,
+            contexts: BTreeMap::new(),
         }
+    }
+}
+
+impl Config {
+    /// Snapshot the active top-level settings into a `ContextProfile`.
+    pub fn snapshot_active(&self) -> ContextProfile {
+        ContextProfile {
+            api_url: self.api_url.clone(),
+            username: self.username.clone(),
+            token: self.token.clone(),
+            default_node_id: self.default_node_id.clone(),
+            ca_cert: self.ca_cert.clone(),
+        }
+    }
+
+    /// Overlay a saved `ContextProfile` onto the top-level fields.
+    pub fn apply_profile(&mut self, profile: &ContextProfile) {
+        self.api_url = profile.api_url.clone();
+        self.username = profile.username.clone();
+        self.token = profile.token.clone();
+        self.default_node_id = profile.default_node_id.clone();
+        self.ca_cert = profile.ca_cert.clone();
     }
 }
 
@@ -152,6 +197,16 @@ pub fn load_stored_config() -> Config {
 /// applied on top. Use this for reading; never save the result.
 pub fn load_config() -> Config {
     let mut config = load_stored_config();
+
+    if let Ok(env_ctx) = env::var("KNAIX_CONTEXT") {
+        let trimmed = env_ctx.trim();
+        if !trimmed.is_empty() {
+            if let Some(profile) = config.contexts.get(trimmed).cloned() {
+                config.apply_profile(&profile);
+                config.active_context = Some(trimmed.to_string());
+            }
+        }
+    }
 
     if let Ok(env_url) = env::var("KNAIX_API_URL") {
         config.api_url = env_url;

@@ -2,6 +2,7 @@ mod ask;
 mod bench;
 mod brand;
 mod config;
+mod context;
 mod device;
 mod diagnostics;
 mod doctor;
@@ -348,6 +349,15 @@ enum Commands {
     /// Show who is logged in, the default node, and the local node's state
     Status,
 
+    /// Show the active user, context, API URL, and auth source (exits 3 when logged out)
+    Whoami,
+
+    /// Manage named environment contexts (prod, staging, local)
+    Context {
+        #[clap(subcommand)]
+        action: ContextAction,
+    },
+
     /// Show or change CLI configuration (API URL and optional custom CA bundle)
     Config {
         /// Set the API URL instead of showing it
@@ -615,6 +625,51 @@ enum Commands {
         /// The node to configure for, as a flag for symmetry with chat and upload
         #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
         node: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContextAction {
+    /// List saved contexts
+    #[clap(alias = "ls")]
+    List,
+
+    /// Print the active context name
+    Current,
+
+    /// Add or update a named context
+    Add {
+        /// Context name (letters, digits, '.', '_' or '-')
+        name: String,
+
+        /// Control plane API URL for this context
+        #[clap(long)]
+        api_url: Option<String>,
+
+        /// Default node for this context
+        #[clap(short = 'n', long = "node")]
+        node: Option<String>,
+
+        /// Custom PEM CA certificate bundle path for this context
+        #[clap(long)]
+        ca_cert: Option<String>,
+
+        /// Switch to this context immediately after saving
+        #[clap(long = "use")]
+        activate: bool,
+    },
+
+    /// Switch to a saved context
+    Use {
+        /// Context name to activate
+        name: String,
+    },
+
+    /// Remove a saved context
+    #[clap(alias = "delete")]
+    Rm {
+        /// Context name to remove
+        name: String,
     },
 }
 
@@ -1387,6 +1442,22 @@ async fn run() -> Result<()> {
             }
             println!("{table}\n");
         }
+        Commands::Whoami => {
+            context::whoami(&ctx, project.as_ref().and_then(|p| p.node.as_deref()))?;
+        }
+        Commands::Context { action } => match action {
+            ContextAction::List => context::list(&ctx)?,
+            ContextAction::Current => context::current(&ctx)?,
+            ContextAction::Add {
+                name,
+                api_url,
+                node,
+                ca_cert,
+                activate,
+            } => context::add(&ctx, &name, api_url, node, ca_cert, activate)?,
+            ContextAction::Use { name } => context::use_context(&ctx, &name)?,
+            ContextAction::Rm { name } => context::remove(&ctx, &name)?,
+        },
         Commands::Config {
             api_url,
             ca_cert,

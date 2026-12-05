@@ -186,6 +186,27 @@ impl Scrubber {
                 s.add(Some(n), hashed(n));
             }
         }
+        for profile in c.contexts.values() {
+            s.add(profile.token.as_deref(), "<token removed>".to_string());
+            if let Some(u) = profile.username.as_deref() {
+                s.add(Some(u), hashed(u));
+            }
+            if let Some(ca) = profile.ca_cert.as_deref() {
+                s.add(Some(ca), "<ca-cert path removed>".to_string());
+            }
+            if profile.api_url != PUBLIC_API_URL {
+                if let Some(host) = url::Url::parse(&profile.api_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                {
+                    let loopback =
+                        matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+                    if !loopback {
+                        s.add(Some(&host), "<host removed>".to_string());
+                    }
+                }
+            }
+        }
 
         if let Some(node) = crate::local::load() {
             s.add(Some(&node.instance_id), hashed(&node.instance_id));
@@ -610,5 +631,38 @@ mod tests {
         assert!(!out.contains("dev-99887766"), "{out}");
         assert!(!out.contains("acme-gpu-box"), "{out}");
         assert!(!out.contains("control.internal.acme.test"), "{out}");
+    }
+
+    #[test]
+    fn saved_context_secrets_and_ca_paths_are_scrubbed() {
+        let _home = crate::config::ScratchHome::new();
+        let mut cfg = crate::config::Config {
+            ca_cert: Some("/Users/alice/corp-root.pem".into()),
+            ..crate::config::Config::default()
+        };
+        cfg.contexts.insert(
+            "staging".into(),
+            crate::config::ContextProfile {
+                api_url: "https://staging.internal.acme.test".into(),
+                username: Some("alice-staging".into()),
+                token: Some("staging_secret_jwt_value".into()),
+                default_node_id: Some("stage-node-1".into()),
+                ca_cert: Some("/Users/alice/staging-ca.pem".into()),
+            },
+        );
+        crate::config::save_config(&cfg).unwrap();
+
+        let scrubber = Scrubber::for_this_machine();
+        let mut m = Manifest::default();
+        let out = scrubber.scrub(
+            "alice-staging hit https://staging.internal.acme.test with staging_secret_jwt_value and /Users/alice/staging-ca.pem /Users/alice/corp-root.pem",
+            "log",
+            &mut m,
+        );
+        assert!(!out.contains("staging_secret_jwt_value"), "{out}");
+        assert!(!out.contains("alice-staging"), "{out}");
+        assert!(!out.contains("staging.internal.acme.test"), "{out}");
+        assert!(!out.contains("staging-ca.pem"), "{out}");
+        assert!(!out.contains("corp-root.pem"), "{out}");
     }
 }
