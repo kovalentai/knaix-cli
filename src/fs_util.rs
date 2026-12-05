@@ -112,12 +112,33 @@ pub fn http_client(timeout: Duration) -> Result<reqwest::Client> {
 
 /// Build an HTTP client with an explicit optional CA certificate bundle path.
 pub fn http_client_with_ca(timeout: Duration, ca_cert: Option<&Path>) -> Result<reqwest::Client> {
+    http_client_builder(Some(timeout), ca_cert)?
+        .build()
+        .context("Could not start the HTTP client")
+}
+
+/// Build an HTTP client for long-lived SSE streams (no whole-request timeout,
+/// keeps connect timeout, TCP keepalive, User-Agent, and custom CA support).
+pub fn http_client_streaming() -> Result<reqwest::Client> {
+    let ca = crate::config::load_config().ca_cert;
+    http_client_builder(None, ca.as_deref().map(Path::new))?
+        .build()
+        .context("Could not start the HTTP client")
+}
+
+fn http_client_builder(
+    timeout: Option<Duration>,
+    ca_cert: Option<&Path>,
+) -> Result<reqwest::ClientBuilder> {
     let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Some(Duration::from_secs(15)))
         .user_agent(concat!("knaix/", env!("CARGO_PKG_VERSION")));
+
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
 
     if let Some(path) = ca_cert {
         for cert in load_extra_ca_certs(path)? {
@@ -125,7 +146,7 @@ pub fn http_client_with_ca(timeout: Duration, ca_cert: Option<&Path>) -> Result<
         }
     }
 
-    builder.build().context("Could not start the HTTP client")
+    Ok(builder)
 }
 
 #[cfg(test)]

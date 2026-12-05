@@ -25,6 +25,7 @@ mod stdin_arg;
 #[cfg(test)]
 mod testing;
 mod top;
+mod trace;
 mod update;
 mod upload_filter;
 mod verify;
@@ -395,6 +396,29 @@ enum Commands {
         /// Number of lines to retrieve (default: 50)
         #[clap(short, long, default_value = "50")]
         lines: usize,
+    },
+
+    /// Inspect or stream live A2A mesh telemetry traces from the control plane
+    Trace {
+        /// Stream live traces over Server-Sent Events until Ctrl-C
+        #[clap(short = 'f', long)]
+        follow: bool,
+
+        /// Filter traces involving this node (matches source or target)
+        #[clap(short = 'n', long = "node")]
+        node: Option<String>,
+
+        /// Filter traces by action (substring match)
+        #[clap(long)]
+        action: Option<String>,
+
+        /// Maximum number of traces to display (default 50 for snapshot)
+        #[clap(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// Skip replayed historical traces when streaming with --follow
+        #[clap(long)]
+        no_replay: bool,
     },
 
     /// Watch every node live: status, load, peers, and the selected node's logs
@@ -1538,6 +1562,22 @@ async fn run() -> Result<()> {
             if let Some(target) = nodes::resolve_target(&ctx, node_id.clone()).await? {
                 nodes::get_logs_for(&ctx, &target, lines).await?;
             }
+        }
+        Commands::Trace {
+            follow,
+            node,
+            action,
+            limit,
+            no_replay,
+        } => {
+            let opts = trace::TraceOptions {
+                follow,
+                node,
+                action,
+                limit,
+                no_replay,
+            };
+            trace::run(&ctx, &opts).await?;
         }
         Commands::Top {
             node_id,
