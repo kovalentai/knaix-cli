@@ -101,18 +101,18 @@ pub fn get_config_path() -> PathBuf {
     path
 }
 
-/// Loads the config exactly as stored on disk, with no environment overrides
-/// applied.
+/// Loads the config from disk without environment overrides, returning an
+/// error if the file exists but cannot be read or parsed as JSON.
 ///
-/// Anything that mutates and then saves the config must start here. Starting
-/// from `load_config` would fold an ephemeral `KNAIX_TOKEN` or `KNAIX_API_URL`
-/// into the saved file, writing a credential the caller only meant to use for
-/// the current process to disk in plaintext.
-pub fn load_stored_config() -> Config {
+/// Background writers (such as the daily update check) use this so they never
+/// overwrite a damaged config file with defaults.
+pub fn try_load_stored_config() -> Result<Config> {
     let path = get_config_path();
     let mut config = if path.exists() {
-        let content = fs::read_to_string(path).unwrap_or_else(|_| "{}".to_string());
-        serde_json::from_str(&content).unwrap_or_else(|_| Config::default())
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("Could not read {}", path.display()))?;
+        serde_json::from_str(&content)
+            .with_context(|| format!("Could not parse {}", path.display()))?
     } else {
         Config::default()
     };
@@ -124,7 +124,24 @@ pub fn load_stored_config() -> Config {
         config.api_url = default_api_url();
     }
 
-    config
+    Ok(config)
+}
+
+/// Loads the config exactly as stored on disk, with no environment overrides
+/// applied.
+///
+/// Anything that mutates and then saves the config must start here. Starting
+/// from `load_config` would fold an ephemeral `KNAIX_TOKEN` or `KNAIX_API_URL`
+/// into the saved file, writing a credential the caller only meant to use for
+/// the current process to disk in plaintext.
+pub fn load_stored_config() -> Config {
+    match try_load_stored_config() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("Warning: {err}; using defaults.");
+            Config::default()
+        }
+    }
 }
 
 /// Loads the effective config: what is on disk, with environment overrides
@@ -187,5 +204,17 @@ mod tests {
 
         assert!(err.to_string().starts_with("Failed to move"), "{err}");
         assert!(occupied.exists());
+    }
+
+    #[test]
+    fn corrupt_config_is_reported_by_try_load_and_falls_back_in_load() {
+        let _home = ScratchHome::new();
+        let path = get_config_path();
+        fs::write(&path, "{not valid json").unwrap();
+
+        assert!(try_load_stored_config().is_err());
+        let fallback = load_stored_config();
+        assert_eq!(fallback.api_url, default_api_url());
+        assert!(fallback.token.is_none());
     }
 }

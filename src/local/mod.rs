@@ -624,9 +624,7 @@ enum Warmth {
 }
 
 async fn warm(node: &LocalNode) -> Warmth {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(WARM_TIMEOUT_SECS))
-        .build()
+    let Ok(client) = crate::fs_util::http_client(std::time::Duration::from_secs(WARM_TIMEOUT_SECS))
     else {
         return Warmth::Unknown;
     };
@@ -738,9 +736,7 @@ async fn warm_up(node: &LocalNode) {
 }
 
 async fn wait_until_ready(node: &LocalNode) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build()?;
+    let client = crate::fs_util::http_client(std::time::Duration::from_secs(2))?;
     let url = format!("{}/health", node.base_url());
 
     print!("  Waiting for the node to open its store");
@@ -880,9 +876,7 @@ pub async fn status(json: bool) -> Result<()> {
     let running = state.as_deref() == Some("running");
 
     let healthy = match (&node, running) {
-        (Some(n), true) => reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(2))
-            .build()?
+        (Some(n), true) => crate::fs_util::http_client(std::time::Duration::from_secs(2))?
             .get(format!("{}/health", n.base_url()))
             .send()
             .await

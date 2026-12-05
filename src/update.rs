@@ -5,7 +5,6 @@ use crate::verify::{self, Outcome, Sources};
 use anyhow::{anyhow, Context, Result};
 use colored::*;
 use futures_util::StreamExt;
-use reqwest::Client;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -36,7 +35,9 @@ pub async fn check_for_update_async() {
         return;
     }
 
-    let config = config::load_stored_config();
+    let Ok(config) = config::try_load_stored_config() else {
+        return;
+    };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::from_secs(0))
@@ -52,10 +53,11 @@ pub async fn check_for_update_async() {
             // Re-read before writing. The command running alongside this check
             // may have saved a token or a default node while the request was in
             // flight, and writing the copy loaded above would undo it.
-            let mut config = config::load_stored_config();
-            config.last_update_check = Some(now);
-            config.latest_known_version = Some(latest);
-            let _ = config::save_config(&config);
+            if let Ok(mut config) = config::try_load_stored_config() {
+                config.last_update_check = Some(now);
+                config.latest_known_version = Some(latest);
+                let _ = config::save_config(&config);
+            }
         }
     }
 }
@@ -90,10 +92,7 @@ fn normalize_version(raw: &str) -> Result<String> {
 }
 
 async fn fetch_latest_version() -> Option<String> {
-    let client = Client::builder()
-        .timeout(Duration::from_millis(1500))
-        .build()
-        .ok()?;
+    let client = crate::fs_util::http_client(Duration::from_millis(1500)).ok()?;
 
     if let Ok(response) = client.get(RELEASE_URL).send().await {
         if response.status().is_success() {
@@ -434,10 +433,11 @@ fn record_checked_version(version: &str) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::from_secs(0))
         .as_secs();
-    let mut cfg = config::load_stored_config();
-    cfg.last_update_check = Some(now);
-    cfg.latest_known_version = Some(version.to_string());
-    let _ = config::save_config(&cfg);
+    if let Ok(mut cfg) = config::try_load_stored_config() {
+        cfg.last_update_check = Some(now);
+        cfg.latest_known_version = Some(version.to_string());
+        let _ = config::save_config(&cfg);
+    }
 }
 
 pub async fn run(ctx: &KnaixContext, check: bool, version: Option<String>) -> Result<()> {
