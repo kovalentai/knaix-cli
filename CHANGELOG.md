@@ -2,6 +2,40 @@
 
 All notable changes to the Knaix CLI will be documented in this file.
 
+## [0.7.1] - 2026-12-04
+
+This release adds verified self-updates (`knaix update`), hardens the device sandbox, gateway, login callback, and config persistence, streams local document uploads in constant memory, and clears two dependency advisories. Nothing is removed or renamed, so scripts and existing workflows need no changes before upgrading.
+
+### Added
+
+- **`knaix update` upgrades the CLI in place through the same verification path as `knaix verify`.** Run `knaix update` for the latest release, `knaix update --check` to check without changing anything (exits 0 when current, 1 when behind, with `-o json` support), or `knaix update --version <ver>` to install a specific published release. Downloads are verified by SHA-256 (plus cosign signature and GitHub build provenance when `cosign` and `gh` are installed), and a missing `.cosign.bundle` on v0.5.0+ is refused rather than downgraded to checksum-only. Homebrew installs are detected and directed to `brew upgrade knaix`, and unwritable directories print the exact `sudo` command before downloading. The daily update banner now recommends `knaix update` (or `brew upgrade knaix` on Homebrew).
+
+### Changed
+
+- **Local document and note uploads now stream in constant memory.** `knaix upload` and `/remember` note ingestion against a local node previously buffered the full file, base64 encoding, and serialized JSON in memory (~3.7x file size). They now stream 48 KiB chunks with an exact precomputed `Content-Length` header and render a progress bar matching remote uploads.
+- **Release binaries are smaller and leaner.** Trimmed unused `tokio` features and enabled thin LTO and symbol stripping in `[profile.release]`.
+
+### Fixed
+
+- **Multi-byte UTF-8 characters split across SSE network chunks are no longer corrupted.** Local and hosted chat streams now buffer raw bytes before decoding newline-delimited frames.
+- **Gateway refusal accounting no longer locks out coordinators during `rpc-server` restarts.** `upstream_unavailable` after a valid ticket and tailnet check no longer charges the peer's refusal budget, and the per-peer refusal table is bounded so a long-running device cannot grow unboundedly.
+- **Corrupt `config.json` files are no longer silently overwritten.** `load_stored_config` now warns to stderr on parse failures, and background update checks skip writing when the file cannot be read cleanly.
+- **Fixes surfaced across the test-coverage expansion.** Fixed six bugs in `knaix selftest` (including `--sweep` JSON reporting, 429 status handling, and expired-session exit code 3), three REPL bugs and a note-filing bug, three exit codes and labels in node listing/metrics/logs, and two silent no-ops when selecting a node to ask.
+
+### Security
+
+- **Hardened `knaix device`, `knaix login`, `knaix update`, `knaix report`, and private file writes.**
+  - Guarded `libc::kill` PID conversions in `device/runner` so corrupted `u32` PIDs above `i32::MAX` cannot wrap to `-1` or negative process groups.
+  - Switched macOS `sandbox-exec` from a 14-item interpreter denylist to `(deny process-exec)` + `(allow process-exec (literal "<binary>"))`, and quoted systemd `BindPaths`/`Environment` values containing whitespace.
+  - Aborted pinned `llama.cpp` archive downloads immediately if a response exceeds the pinned `archive.bytes` ceiling.
+  - Validated release feed version strings as plain dotted numeric semver before caching or printing, preventing terminal escape injection.
+  - Removed external Google Fonts requests from the local login callback page, added `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, enforced single-use completion, and propagated session-save failures.
+  - Extended `knaix report`'s diagnostic scrubber to redact `device.json` tokens, IDs, names, and non-default control-plane hosts.
+  - Unified private file writes (`config.json`, `device.json`, `local.json`) onto atomic `0o600` creation (`create_new` + unique temp path + cleanup on error) with `0o700` directories.
+- **`quinn-udp` 0.5.15 to 0.5.16, for [RUSTSEC-2026-0538](https://rustsec.org/advisories/RUSTSEC-2026-0538).** Fixes a potential receive-loop spin on truncated datagrams.
+- **`url` 2.5.8 to 2.5.9, for [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592).** Fixes a stack overflow in `Url::origin()` on nested `blob:` URLs.
+- **`pin-project-lite` 0.2.17 to 0.2.19.** Replaces a yanked patch release.
+
 ## [0.7.0] - 2026-11-08
 
 Two reasons to take this one. It clears two advisories in the certificate checks under every HTTPS connection the CLI makes. And it adds `knaix device`, which lends a machine you own to a pooled model, so one large model can run across several of your machines. One thing to check before upgrading: `knaix report` now exits 6 rather than 7 when its `--out` file already exists, so a script that branches on that code needs the new one.
