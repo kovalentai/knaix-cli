@@ -22,6 +22,7 @@ mod chat;
 mod citations;
 mod documents;
 mod memory;
+mod search;
 mod upload;
 
 use chat::find_source;
@@ -48,6 +49,7 @@ pub use documents::{
 use memory::memory_file_path;
 use memory::NOTES_FILE;
 pub use memory::{ingest_note, memory_key, save_note, view_memory};
+pub use search::{print_search_results, search, SearchOptions};
 use upload::stream_local_ingest_body;
 #[cfg(test)]
 use upload::upload_local;

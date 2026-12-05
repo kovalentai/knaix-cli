@@ -98,6 +98,10 @@ fn print_help() {
     let rows: &[(&str, &str)] = &[
         ("/help", "Show this help"),
         (
+            "/search <query>",
+            "Search the node's knowledge base without generating an answer",
+        ),
+        (
             "/remember <fact>",
             "Save a fact to this node's notes and ingest it",
         ),
@@ -218,6 +222,25 @@ pub async fn run(
                         "/exit" | "/quit" => break,
                         "/help" => {
                             print_help();
+                            continue;
+                        }
+                        "/search" => {
+                            let q = args.trim();
+                            if q.is_empty() {
+                                println!("{} Usage: /search <query>", "Error:".red());
+                            } else {
+                                let opts = crate::nodes::SearchOptions {
+                                    retrieval: options.retrieval.clone(),
+                                    ..crate::nodes::SearchOptions::default()
+                                };
+                                match crate::nodes::search(ctx, target, q, &opts).await {
+                                    Ok(res) => {
+                                        let _ =
+                                            crate::nodes::print_search_results(ctx, &res, false);
+                                    }
+                                    Err(e) => println!("{} {}", "Error:".red(), e),
+                                }
+                            }
                             continue;
                         }
                         "/remember" => {

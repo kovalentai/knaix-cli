@@ -183,6 +183,36 @@ enum Commands {
         doc: Vec<String>,
     },
 
+    /// Search a node's knowledge base directly without waiting for LLM synthesis
+    Search {
+        /// The search query (or '-' to read from standard input)
+        query: String,
+
+        /// The node to search (falls back to the default)
+        #[clap(short = 'n', long = "node-id")]
+        node_id: Option<String>,
+
+        /// Number of passages to retrieve (1..=50, default 5)
+        #[clap(short = 'k', long = "k", value_name = "N")]
+        k: Option<u32>,
+
+        /// Limit search to one or more documents (repeatable; name or document id)
+        #[clap(short = 'd', long = "doc", value_name = "NAME")]
+        docs: Vec<String>,
+
+        /// Only show matches with a score at or above this threshold
+        #[clap(long)]
+        min_score: Option<f64>,
+
+        /// Print full passage text instead of compact snippets
+        #[clap(long)]
+        full: bool,
+
+        /// Skip cross-encoder reranking
+        #[clap(long)]
+        no_rerank: bool,
+    },
+
     /// Ingest a file or directory into a node's knowledge base
     Upload {
         /// The node to ingest into (falls back to the default)
@@ -1047,6 +1077,37 @@ async fn run() -> Result<()> {
                     nodes::print_answer_timing(&answer);
                     nodes::print_answer_footer(&target, &answer);
                 }
+            }
+        }
+        Commands::Search {
+            query,
+            node_id,
+            k,
+            docs,
+            min_score,
+            full,
+            no_rerank,
+        } => {
+            let query = if stdin_arg::is_stdin(&query) {
+                stdin_arg::read_text("the search query")?
+            } else {
+                query
+            };
+            let k = nodes::checked_k(k)?;
+            let node_id = project_node(node_id, project.as_ref());
+            if let Some(target) = nodes::resolve_target(&ctx, node_id).await? {
+                let document_ids = if docs.is_empty() {
+                    Vec::new()
+                } else {
+                    nodes::scope_to_documents(&ctx, &target, &docs).await?
+                };
+                let opts = nodes::SearchOptions {
+                    retrieval: nodes::Retrieval { k, document_ids },
+                    min_score,
+                    rerank: !no_rerank,
+                };
+                let result = nodes::search(&ctx, &target, &query, &opts).await?;
+                nodes::print_search_results(&ctx, &result, full)?;
             }
         }
         Commands::Upload {
