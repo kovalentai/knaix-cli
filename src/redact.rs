@@ -632,4 +632,37 @@ mod tests {
         assert!(!out.contains("acme-gpu-box"), "{out}");
         assert!(!out.contains("control.internal.acme.test"), "{out}");
     }
+
+    #[test]
+    fn saved_context_secrets_and_ca_paths_are_scrubbed() {
+        let _home = crate::config::ScratchHome::new();
+        let mut cfg = crate::config::Config {
+            ca_cert: Some("/Users/alice/corp-root.pem".into()),
+            ..crate::config::Config::default()
+        };
+        cfg.contexts.insert(
+            "staging".into(),
+            crate::config::ContextProfile {
+                api_url: "https://staging.internal.acme.test".into(),
+                username: Some("alice-staging".into()),
+                token: Some("staging_secret_jwt_value".into()),
+                default_node_id: Some("stage-node-1".into()),
+                ca_cert: Some("/Users/alice/staging-ca.pem".into()),
+            },
+        );
+        crate::config::save_config(&cfg).unwrap();
+
+        let scrubber = Scrubber::for_this_machine();
+        let mut m = Manifest::default();
+        let out = scrubber.scrub(
+            "alice-staging hit https://staging.internal.acme.test with staging_secret_jwt_value and /Users/alice/staging-ca.pem /Users/alice/corp-root.pem",
+            "log",
+            &mut m,
+        );
+        assert!(!out.contains("staging_secret_jwt_value"), "{out}");
+        assert!(!out.contains("alice-staging"), "{out}");
+        assert!(!out.contains("staging.internal.acme.test"), "{out}");
+        assert!(!out.contains("staging-ca.pem"), "{out}");
+        assert!(!out.contains("corp-root.pem"), "{out}");
+    }
 }
