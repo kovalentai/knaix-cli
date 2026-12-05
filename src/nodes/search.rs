@@ -463,4 +463,134 @@ mod tests {
         assert_eq!(res.matches[0].score, Some(0.88));
         assert_eq!(res.matches[0].document_id.as_deref(), Some("doc-a"));
     }
+
+    #[tokio::test]
+    async fn search_handles_empty_results_doc_scoping_notes_and_errors() {
+        let app = Router::new()
+            .route(
+                "/api/knowledge/n-ok/search",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "success": true,
+                        "data": {
+                            "matches": [
+                                {
+                                    "id": "c1",
+                                    "content": "Saved fact",
+                                    "metadata": { "source": NOTES_FILE, "document_id": "doc-note" },
+                                    "rrfScore": 0.42
+                                },
+                                {
+                                    "id": "c2",
+                                    "content": "Other doc",
+                                    "metadata": { "filename": "Other.md", "documentId": "doc-other" },
+                                    "rrfScore": 0.40
+                                }
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/knowledge/n-err/search",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": "boom" })),
+                    )
+                }),
+            )
+            .route(
+                "/api/query/answer/stream",
+                post(|| async {
+                    let body = "event: error\ndata: {\"error\":\"store busy\"}\n\n";
+                    ([("content-type", "text/event-stream")], body)
+                }),
+            );
+        let base = serve(app).await;
+        let ctx = test_ctx(&base, "text");
+
+        // Doc-scoped remote search keeps only the matching document and renames NOTES_FILE.
+        let opts = SearchOptions {
+            retrieval: Retrieval {
+                k: 5,
+                document_ids: vec!["doc-note".into()],
+            },
+            min_score: None,
+            rerank: false,
+        };
+        let res = search(
+            &ctx,
+            &Target::Remote {
+                uuid: "n-ok".into(),
+            },
+            "fact",
+            &opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.matches.len(), 1);
+        assert_eq!(res.matches[0].source, "your saved note (/remember)");
+        assert_eq!(res.matches[0].score, Some(0.42));
+
+        // Empty results render cleanly in text mode.
+        let empty = SearchResult {
+            query: "none".into(),
+            matches: Vec::new(),
+            reranker: None,
+            elapsed_ms: 1,
+        };
+        print_search_results(&ctx, &empty, false).unwrap();
+
+        // Remote HTTP 500 surfaces as an error.
+        let err = search(
+            &ctx,
+            &Target::Remote {
+                uuid: "n-err".into(),
+            },
+            "q",
+            &SearchOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
+
+        // Local SSE `error` event surfaces as an error.
+        let err = search(
+            &ctx,
+            &Target::Local {
+                base: base.clone(),
+                instance_id: "inst-1".into(),
+            },
+            "q",
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("store busy"), "{err}");
+
+        // Local HTTP 500 surfaces as an error.
+        let err_base = serve(Router::new().route(
+            "/api/query/answer/stream",
+            post(|| async {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "message": "not ready" })),
+                )
+            }),
+        ))
+        .await;
+        let err = search(
+            &ctx,
+            &Target::Local {
+                base: err_base,
+                instance_id: "inst-1".into(),
+            },
+            "q",
+            &SearchOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not ready"), "{err}");
+    }
 }
