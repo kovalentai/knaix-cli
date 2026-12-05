@@ -27,6 +27,45 @@ fn serve_node(body: &'static str) -> u16 {
 ///
 /// A stub that only answers can show that a command did something; it cannot
 /// show *what*. The sweep hands ids to a delete, so which ids were sent is the
+/// Drain one HTTP/1.1 request (headers + Content-Length body) so the server
+/// never closes the socket with unread streamed body bytes in flight (which
+/// triggers a TCP RST on Windows).
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        raw.extend_from_slice(&chunk[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let end = pos + 4;
+                header_end = Some(end);
+                let headers = String::from_utf8_lossy(&raw[..end]);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(end) = header_end {
+            if raw.len() >= end + content_length {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&raw).to_string()
+}
+
 /// part worth asserting, and it is invisible without this.
 fn serve_node_recording(body: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("could not bind");
@@ -36,9 +75,7 @@ fn serve_node_recording(body: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let mut buf = [0u8; 4096];
-            let read = stream.read(&mut buf).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..read]).to_string();
+            let request = read_http_request(&mut stream);
             record.lock().unwrap().push(request);
             let _ = write!(
                 stream,
