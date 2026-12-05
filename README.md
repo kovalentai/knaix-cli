@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/kovalent-logo.svg" alt="" width="88" />
+<img src="https://kovalentai.com/logo-multicolor.png" alt="Kovalent AI Logo" width="88" />
 
 # Knaix
 
