@@ -440,4 +440,56 @@ mod tests {
         whoami(&text, Some("project-node")).unwrap();
         whoami(&json, None).unwrap();
     }
+
+    #[test]
+    fn updating_existing_context_preserves_session_and_rejects_bad_ca_cert() {
+        let _home = ScratchHome::new();
+        let text = test_ctx("text");
+
+        // Invalid CA cert fails closed before saving.
+        let err = add(
+            &text,
+            "corp",
+            Some("https://corp.example.test".into()),
+            None,
+            Some("/no/such/ca.pem".into()),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(code_of(&err), Code::Precondition);
+
+        // Create `first` active, then save a session on it.
+        add(&text, "first", None, Some("n-1".into()), None, true).unwrap();
+        let mut stored = load_stored_config();
+        stored.token = Some("first-tok".into());
+        stored.username = Some("bob".into());
+        save_config(&stored).unwrap();
+
+        // Activating `second` via `add(..., true)` snapshots `first`.
+        add(
+            &text,
+            "second",
+            Some("https://second.example.test".into()),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        // Updating `first` with `None` fields preserves its saved URL, session, and node.
+        add(&text, "first", None, None, None, false).unwrap();
+        let after = load_stored_config();
+        let first = after.contexts.get("first").unwrap();
+        assert_eq!(first.token.as_deref(), Some("first-tok"));
+        assert_eq!(first.username.as_deref(), Some("bob"));
+        assert_eq!(first.default_node_id.as_deref(), Some("n-1"));
+
+        // Token-only session (no username) with ca_cert renders cleanly in whoami.
+        let mut tok_only = load_stored_config();
+        tok_only.token = Some("bare-token".into());
+        tok_only.username = None;
+        tok_only.ca_cert = Some("/etc/ssl/corp.pem".into());
+        save_config(&tok_only).unwrap();
+        whoami(&text, None).unwrap();
+    }
 }
