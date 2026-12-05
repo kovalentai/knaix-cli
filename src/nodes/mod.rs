@@ -2737,4 +2737,72 @@ mod target_tests {
             assert_eq!(decoded, data, "mismatch for len={len}");
         }
     }
+
+    #[test]
+    fn plan_upload_blocks_sensitive_files_and_secrets_unless_allowed() {
+        let home = crate::config::ScratchHome::new();
+        let dir = home.0.join("corpus");
+        std::fs::create_dir_all(&dir).unwrap();
+        let clean = dir.join("readme.md");
+        let env_file = dir.join(".env");
+        let leaked = dir.join("notes.md");
+        std::fs::write(&clean, "hello world").unwrap();
+        std::fs::write(&env_file, "DATABASE_URL=postgres://localhost").unwrap();
+        std::fs::write(
+            &leaked,
+            concat!("token = ghp_", "000000000000000000000000000000000000"),
+        )
+        .unwrap();
+
+        let ctx = KnaixContext {
+            config: crate::config::Config::default(),
+            client: reqwest::Client::new(),
+            output_format: "text".into(),
+            quiet: true,
+        };
+        let strict = UploadOptions {
+            include: vec![],
+            exclude: vec![],
+            all: false,
+            allow_secrets: false,
+        };
+
+        // Single sensitive file -> Code::Denied
+        let err = plan_upload(&ctx, env_file.to_str().unwrap(), &strict)
+            .err()
+            .unwrap();
+        assert_eq!(crate::exit::code_of(&err), Code::Denied);
+
+        // Single file containing secret -> Code::Denied
+        let err = plan_upload(&ctx, leaked.to_str().unwrap(), &strict)
+            .err()
+            .unwrap();
+        assert_eq!(crate::exit::code_of(&err), Code::Denied);
+
+        // Directory scan skips both sensitive file and secret-bearing file
+        let plan = plan_upload(&ctx, dir.to_str().unwrap(), &strict).unwrap();
+        assert_eq!(plan.queue, vec![clean.clone()]);
+        assert!(plan
+            .summary
+            .skipped
+            .iter()
+            .any(|(n, r)| n == ".env" && *r == SkipReason::SensitiveFile));
+        assert!(plan
+            .summary
+            .skipped
+            .iter()
+            .any(|(n, r)| n == "notes.md" && *r == SkipReason::ContainsSecret));
+
+        // --allow-secrets overrides both checks
+        let permissive = UploadOptions {
+            include: vec![],
+            exclude: vec![],
+            all: true,
+            allow_secrets: true,
+        };
+        assert!(plan_upload(&ctx, env_file.to_str().unwrap(), &permissive).is_ok());
+        assert!(plan_upload(&ctx, leaked.to_str().unwrap(), &permissive).is_ok());
+        let plan = plan_upload(&ctx, dir.to_str().unwrap(), &permissive).unwrap();
+        assert_eq!(plan.queue.len(), 3);
+    }
 }

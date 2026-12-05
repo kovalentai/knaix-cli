@@ -317,6 +317,7 @@ pub struct UploadOptions {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub all: bool,
+    pub allow_secrets: bool,
 }
 
 /// What an upload would send, worked out without touching the network.
@@ -342,15 +343,31 @@ pub fn plan_upload(
         return Err(anyhow!("Path not found: {}", file_path)).coded(Code::NotFound);
     }
 
-    let filter = UploadFilter::new(&opts.include, &opts.exclude, opts.all)?;
+    let filter = UploadFilter::new(&opts.include, &opts.exclude, opts.all)?
+        .with_allow_secrets(opts.allow_secrets);
 
     if !base_path.is_dir() {
+        let name = file_name_of(base_path);
+        if !opts.allow_secrets {
+            if crate::upload_filter::is_sensitive_filename(base_path) {
+                return Err(anyhow!(
+                    "Refusing to upload sensitive file '{name}'. Pass --allow-secrets to override."
+                ))
+                .coded(Code::Denied);
+            }
+            if let Some(kind) = crate::upload_filter::scan_file_for_secrets(base_path) {
+                return Err(anyhow!(
+                    "Refusing to upload '{name}': appears to contain {kind}. Pass --allow-secrets to override."
+                ))
+                .coded(Code::Denied);
+            }
+        }
         // A named file is uploaded because it was named. Filters describe how
         // to search a directory, not permission to ignore an explicit request.
         return Ok(UploadPlan {
             queue: vec![base_path.to_path_buf()],
             summary: UploadSummary::default(),
-            single_file: Some(file_name_of(base_path)),
+            single_file: Some(name),
         });
     }
 
@@ -388,7 +405,17 @@ pub fn plan_upload(
             Some(reason) => summary
                 .skipped
                 .push((relative.display().to_string(), reason)),
-            None => queue.push(path.to_path_buf()),
+            None => {
+                if !opts.allow_secrets
+                    && crate::upload_filter::scan_file_for_secrets(path).is_some()
+                {
+                    summary
+                        .skipped
+                        .push((relative.display().to_string(), SkipReason::ContainsSecret));
+                } else {
+                    queue.push(path.to_path_buf());
+                }
+            }
         }
     }
 

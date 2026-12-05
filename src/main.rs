@@ -208,6 +208,11 @@ enum Commands {
         #[clap(long)]
         all: bool,
 
+        /// Allow uploading sensitive filenames (e.g. .env, *.key) and files
+        /// whose contents match secret patterns
+        #[clap(long)]
+        allow_secrets: bool,
+
         /// Replace what is already filed under the same name, instead of
         /// adding a second copy of it
         #[clap(long)]
@@ -1043,6 +1048,7 @@ async fn run() -> Result<()> {
             include,
             exclude,
             all,
+            allow_secrets,
             replace,
             dry_run,
         } => {
@@ -1051,6 +1057,7 @@ async fn run() -> Result<()> {
                 include: project_globs(include, project.as_ref().map(|p| &p.upload.include)),
                 exclude: project_globs(exclude, project.as_ref().map(|p| &p.upload.exclude)),
                 all,
+                allow_secrets,
             };
 
             if stdin_arg::is_stdin(&file_path) {
@@ -1064,6 +1071,14 @@ async fn run() -> Result<()> {
                     // same upload path as a named one, rather than a second
                     // code path that would drift from it.
                     let bytes = stdin_arg::read_bytes("the document")?;
+                    if !allow_secrets {
+                        if let Some(kind) = upload_filter::detect_secret_in_bytes(&bytes) {
+                            return Err(anyhow!(
+                                "Refusing to upload piped input '{checked}': appears to contain {kind}. Pass --allow-secrets to override."
+                            ))
+                            .coded(exit::Code::Denied);
+                        }
+                    }
                     let staged = stdin_arg::TempFile::write(&checked, &bytes)?;
                     if let Some(target) = nodes::resolve_target(&ctx, node_id.clone()).await? {
                         // Same order as a file: what is there goes only once the
