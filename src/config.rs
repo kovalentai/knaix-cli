@@ -16,6 +16,9 @@ pub struct Config {
     pub last_update_check: Option<u64>,
     #[serde(default)]
     pub latest_known_version: Option<String>,
+    /// Optional path to a PEM CA certificate bundle for internal/enterprise PKI.
+    #[serde(default)]
+    pub ca_cert: Option<String>,
 }
 
 /// Written by hand rather than derived. A derived `Default` gives `api_url` an
@@ -32,6 +35,7 @@ impl Default for Config {
             default_node_id: None,
             last_update_check: None,
             latest_known_version: None,
+            ca_cert: None,
         }
     }
 }
@@ -154,6 +158,12 @@ pub fn load_config() -> Config {
     }
     if let Ok(env_token) = env::var("KNAIX_TOKEN") {
         config.token = Some(env_token);
+    }
+    if let Ok(env_ca) = env::var("KNAIX_CA_CERT") {
+        let trimmed = env_ca.trim();
+        if !trimmed.is_empty() {
+            config.ca_cert = Some(trimmed.to_string());
+        }
     }
 
     config

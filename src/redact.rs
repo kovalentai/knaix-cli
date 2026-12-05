@@ -175,6 +175,9 @@ impl Scrubber {
         let c = crate::config::load_config();
 
         s.add(c.token.as_deref(), "<token removed>".to_string());
+        if let Some(ca) = c.ca_cert.as_deref() {
+            s.add(Some(ca), "<ca-cert path removed>".to_string());
+        }
         if let Some(u) = c.username.as_deref() {
             s.add(Some(u), hashed(u));
         }
