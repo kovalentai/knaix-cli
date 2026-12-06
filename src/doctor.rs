@@ -726,6 +726,7 @@ mod tests {
             client: reqwest::Client::new(),
             output_format: "text".into(),
             quiet: true,
+            verbose: false,
         };
         assert!(check_ca_cert(&ctx).is_none());
 

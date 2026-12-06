@@ -277,14 +277,16 @@ pub struct KnaixContext {
     pub output_format: String,
     /// Suppress commentary, keeping results and errors.
     pub quiet: bool,
+    /// Print low-level diagnostic detail to stderr for engineers.
+    pub verbose: bool,
 }
 
 impl KnaixContext {
     pub fn new(output_format: String) -> Self {
-        Self::with_quiet(output_format, false)
+        Self::with_flags(output_format, false, false)
     }
 
-    pub fn with_quiet(output_format: String, quiet: bool) -> Self {
+    pub fn with_flags(output_format: String, quiet: bool, verbose: bool) -> Self {
         let config = load_config();
         let client = crate::fs_util::http_client(Duration::from_secs(30))
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -294,6 +296,17 @@ impl KnaixContext {
             client,
             output_format,
             quiet,
+            verbose,
+        }
+    }
+
+    /// Print engineering detail to stderr when `--verbose` is active.
+    ///
+    /// Stays silent under `--quiet` and `-o json` so structured output pipes
+    /// are never polluted.
+    pub fn debug(&self, line: &str) {
+        if self.verbose && !self.quiet && self.output_format != "json" {
+            eprintln!("{} {}", "[verbose]".dimmed(), line.dimmed());
         }
     }
 
@@ -1815,6 +1828,7 @@ mod tests {
                 client: reqwest::Client::new(),
                 output_format: "text".into(),
                 quiet: true,
+                verbose: false,
             }
         }
 
@@ -2725,6 +2739,7 @@ mod target_tests {
             client: reqwest::Client::new(),
             output_format: "text".into(),
             quiet: true,
+            verbose: false,
         };
 
         for (idx, len) in [0usize, 1, 2, 3, 4, 120_001].into_iter().enumerate() {
@@ -2766,6 +2781,7 @@ mod target_tests {
             client: reqwest::Client::new(),
             output_format: "text".into(),
             quiet: true,
+            verbose: false,
         };
         let strict = UploadOptions {
             include: vec![],

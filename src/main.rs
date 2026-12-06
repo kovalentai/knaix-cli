@@ -21,6 +21,7 @@ mod repl;
 mod report;
 mod selftest;
 mod shell;
+mod start;
 mod stdin_arg;
 #[cfg(test)]
 mod testing;
@@ -79,8 +80,12 @@ struct Cli {
     pub output: String,
 
     /// Suppress progress and commentary; results and errors still print
-    #[clap(short = 'q', long, global = true)]
+    #[clap(short = 'q', long, global = true, conflicts_with = "verbose")]
     pub quiet: bool,
+
+    /// Show engineering detail (endpoints, checksums, timings) on stderr
+    #[clap(long, global = true)]
+    pub verbose: bool,
 
     /// Print version information
     #[clap(short = 'v', short_alias = 'V', long)]
@@ -92,6 +97,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Guided first-run: start a node, ingest a file/folder/URL, and get a cited answer
+    Start {
+        /// Optional file, folder, or http(s) URL to ingest right away
+        #[clap(value_name = "PATH_OR_URL")]
+        source: Option<String>,
+
+        /// The node to use (defaults to local, starting it if needed)
+        #[clap(short = 'n', long = "node-id")]
+        node_id: Option<String>,
+
+        /// Ask this question right after ingestion instead of prompting
+        #[clap(long)]
+        question: Option<String>,
+
+        /// Allow ingesting files that match sensitive-file or secret rules
+        #[clap(long)]
+        allow_secrets: bool,
+    },
+
     /// Log in to your Kovalent account (opens the browser)
     ///
     /// With --no-browser, signs in here instead: username, password, and the
@@ -992,7 +1016,7 @@ async fn run() -> Result<()> {
         }
     };
 
-    let ctx = KnaixContext::with_quiet(cli.output.clone(), cli.quiet);
+    let ctx = KnaixContext::with_flags(cli.output.clone(), cli.quiet, cli.verbose);
 
     // Read once. A file that cannot be parsed stops the command rather than
     // being skipped, or the command runs under settings the file does not ask
@@ -1020,6 +1044,23 @@ async fn run() -> Result<()> {
         matches!(command, Commands::Doctor { .. } | Commands::Update { .. });
 
     match command {
+        Commands::Start {
+            source,
+            node_id,
+            question,
+            allow_secrets,
+        } => {
+            start::run(
+                &ctx,
+                start::StartOptions {
+                    node_id: project_node(node_id, project.as_ref()),
+                    source,
+                    question,
+                    allow_secrets,
+                },
+            )
+            .await?;
+        }
         Commands::Login {
             no_browser,
             username,
