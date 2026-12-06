@@ -632,6 +632,7 @@ mod tests {
             client: reqwest::Client::new(),
             output_format: format.to_string(),
             quiet: true,
+            verbose: false,
         }
     }
 

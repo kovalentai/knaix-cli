@@ -151,6 +151,7 @@ leave` stops the machine and removes it from your account.
 
 | Command          | Description                                           |
 | :--------------- | :---------------------------------------------------- |
+| `knaix start`    | Guided first-run: prepare a node, ingest a file, folder, or URL, and ask a cited question. |
 | `knaix login`    | Sign in through your browser, following your configured API URL. |
 | `knaix logout`   | Remove the saved session token from this machine.     |
 | `knaix up`       | Provision a hosted node on your Kovalent account.     |
@@ -183,6 +184,8 @@ leave` stops the machine and removes it from your account.
   so CI pipelines don't parse tables. Text output is rendered with `comfy-table`.
 - `-q`, `--quiet`: suppress progress and commentary. Results and errors still
   print, so a script can use it without hiding a failure.
+- `--verbose`: print engineering detail (endpoints, node state, timings) to
+  stderr. Silenced under `--quiet` and `-o json`.
 - `--version`: output the current installed binary version.
 
 ## What you get

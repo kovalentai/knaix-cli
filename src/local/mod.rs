@@ -1492,6 +1492,7 @@ esac"#;
                 client: reqwest::Client::new(),
                 output_format: "text".into(),
                 quiet: true,
+                verbose: false,
             }
         }
 
