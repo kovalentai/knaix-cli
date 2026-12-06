@@ -161,7 +161,7 @@ leave` stops the machine and removes it from your account.
 | `knaix chat`     | Ask a node one question and print the grounded answer.|
 | `knaix upload`   | Ingest one or more files, directories, http(s) URLs, or stdin (`-`) into a node's knowledge base. |
 | `knaix memory`   | List or read the notes saved with `/remember`.        |
-| `knaix mcp`      | Print the MCP client config that points Claude Code, Claude Desktop or Cursor at a node. |
+| `knaix mcp`      | Wire Claude Code, Cursor, VS Code, Windsurf, or Claude Desktop (`install`, `uninstall`, `clients`), or print the MCP config block. |
 | `knaix device`   | Lend this machine to a pooled model (`join`, `status`, `ls`, `logs`, `rekey`, `leave`). |
 | `knaix local`    | Run the whole stack on this machine (`setup`, `up`, `reset`, `down`, `status`, `logs`), or `connect`/`disconnect` it to your account to see it in the dashboard. |
 | `knaix verify`   | Check that this binary is the one we published: checksum, signature, and build provenance. |

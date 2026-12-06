@@ -292,6 +292,7 @@ pub(super) fn remember_choice(
         remote_id: None,
         relay_pid: None,
         generation_timeout_secs: None,
+        api_keys: Vec::new(),
     });
     node.model_url = model_url;
     node.model = model;

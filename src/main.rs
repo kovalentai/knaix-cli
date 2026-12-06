@@ -642,14 +642,22 @@ enum Commands {
         version: Option<String>,
     },
 
-    /// Print the MCP client config that points an editor at a node
+    /// Configure an editor or print the MCP client config that points at a node
+    #[clap(args_conflicts_with_subcommands = true)]
     Mcp {
+        #[clap(subcommand)]
+        action: Option<mcp::McpAction>,
+
         /// The node to configure for (falls back to the default)
         node_id: Option<String>,
 
         /// The node to configure for, as a flag for symmetry with chat and upload
         #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
         node: Option<String>,
+
+        /// Revoke other local keys instead of keeping previously wired clients working
+        #[clap(long)]
+        replace_keys: bool,
     },
 }
 
@@ -1810,8 +1818,24 @@ async fn run() -> Result<()> {
             clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
             return Ok(());
         }
-        Commands::Mcp { node_id, node } => {
-            mcp::run(&ctx, node_id.or(node)).await?;
+        Commands::Mcp {
+            action,
+            node_id,
+            node,
+            replace_keys,
+        } => {
+            let fallback = project_node(None, project.as_ref());
+            match action {
+                Some(act) => mcp::dispatch(&ctx, act, fallback).await?,
+                None => {
+                    mcp::run(
+                        &ctx,
+                        project_node(node_id.or(node), project.as_ref()),
+                        replace_keys,
+                    )
+                    .await?;
+                }
+            }
         }
 
         Commands::Verify {

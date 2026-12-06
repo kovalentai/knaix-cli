@@ -72,6 +72,19 @@ fn image() -> String {
         .unwrap_or_else(|_| "ghcr.io/kovalentai/node-runtime:latest".to_string())
 }
 
+/// Digest of an API key installed on the local node.
+///
+/// Stored as its SHA-256 hash only -- never the raw bearer token -- so
+/// `knaix mcp` and `knaix api` can add or rotate one client's key without
+/// wiping keys already handed to other editors or tools.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LocalKeyRecord {
+    pub id: String,
+    pub label: String,
+    pub token_hash: String,
+    pub scopes: Vec<String>,
+}
+
 /// What `local up` recorded, so later commands can find the node it started.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LocalNode {
@@ -102,6 +115,9 @@ pub struct LocalNode {
     /// back. Absent means the node's own default.
     #[serde(default)]
     pub generation_timeout_secs: Option<u64>,
+    /// Digests of keys installed on this local node (for additive MCP/API setup).
+    #[serde(default)]
+    pub api_keys: Vec<LocalKeyRecord>,
 }
 
 impl LocalNode {
@@ -120,6 +136,26 @@ fn state_path() -> PathBuf {
 pub fn load() -> Option<LocalNode> {
     let raw = std::fs::read_to_string(state_path()).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Key digests recorded for `instance_id` on the local node.
+pub fn load_api_keys(instance_id: &str) -> Vec<LocalKeyRecord> {
+    match load() {
+        Some(node) if node.instance_id == instance_id => node.api_keys,
+        _ => Vec::new(),
+    }
+}
+
+/// Persist the current key digest set for `instance_id`, when `local.json`
+/// describes that node.
+pub fn save_api_keys(instance_id: &str, keys: Vec<LocalKeyRecord>) -> Result<()> {
+    if let Some(mut node) = load() {
+        if node.instance_id == instance_id {
+            node.api_keys = keys;
+            save(&node)?;
+        }
+    }
+    Ok(())
 }
 
 fn save(node: &LocalNode) -> Result<()> {
@@ -368,10 +404,10 @@ pub async fn up(
 
     // Keep the instance id across restarts, or everything already ingested
     // becomes unreachable under a new one.
-    // Carry the identity and any live connection across a restart.
-    let (instance_id, prev_remote_id, prev_relay_pid) = match saved {
-        Some(n) => (n.instance_id, n.remote_id, n.relay_pid),
-        None => (new_instance_id(), None, None),
+    // Carry the identity, key digests, and any live connection across a restart.
+    let (instance_id, prev_remote_id, prev_relay_pid, prev_api_keys) = match saved {
+        Some(n) => (n.instance_id, n.remote_id, n.relay_pid, n.api_keys),
+        None => (new_instance_id(), None, None, Vec::new()),
     };
 
     let port_map = port_mapping(launch.port);
@@ -490,6 +526,7 @@ pub async fn up(
         remote_id: prev_remote_id,
         relay_pid: prev_relay_pid,
         generation_timeout_secs: launch.generation_timeout_secs,
+        api_keys: prev_api_keys,
     };
     save(&node)?;
 
@@ -1221,6 +1258,7 @@ mod tests {
             remote_id: None,
             relay_pid: None,
             generation_timeout_secs: None,
+            api_keys: Vec::new(),
         }
     }
 
