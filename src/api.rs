@@ -90,9 +90,11 @@ pub async fn run(
         ExportFormat::Human
     };
 
-    let target = resolve_target(ctx, node_id)
-        .await?
-        .ok_or_else(|| anyhow!("No node selected. Run 'knaix list' to see your nodes."))?;
+    let Some(target) = resolve_target(ctx, node_id).await? else {
+        return Err(anyhow!(
+            "No node selected. Run 'knaix list' to see your nodes."
+        ));
+    };
 
     match target {
         Target::Local { base, instance_id } => {
@@ -111,6 +113,17 @@ pub async fn dispatch(
     match action {
         ApiAction::Test { node_id, key } => test_endpoint(ctx, node_id.or(project_node), key).await,
     }
+}
+
+fn first_non_empty_env(names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Ok(val) = std::env::var(name) {
+            if !val.trim().is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 async fn run_local(
@@ -149,19 +162,14 @@ async fn test_endpoint(
     node_id: Option<String>,
     key_flag: Option<String>,
 ) -> Result<()> {
-    let target = resolve_target(ctx, node_id)
-        .await?
-        .ok_or_else(|| anyhow!("No node selected. Run 'knaix list' to see your nodes."))?;
+    let Some(target) = resolve_target(ctx, node_id).await? else {
+        return Err(anyhow!(
+            "No node selected. Run 'knaix list' to see your nodes."
+        ));
+    };
 
-    let env_key = std::env::var("KNAIX_API_KEY")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("OPENAI_API_KEY")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        });
-    let supplied_key = key_flag.or(env_key);
+    let supplied_key =
+        key_flag.or_else(|| first_non_empty_env(&["KNAIX_API_KEY", "OPENAI_API_KEY"]));
 
     let (base_url, token) = match target {
         Target::Local { base, instance_id } => {
@@ -184,14 +192,13 @@ async fn test_endpoint(
             (url, tok)
         }
         Target::Remote { uuid } => {
-            let tok = supplied_key
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Testing a hosted node's /v1 surface requires an API key. \
+            let Some(tok) = supplied_key else {
+                return Err(anyhow!(
+                    "Testing a hosted node's /v1 surface requires an API key. \
                      Pass --key <token> or set KNAIX_API_KEY / OPENAI_API_KEY."
-                    )
-                })
-                .coded(Code::Usage)?;
+                ))
+                .coded(Code::Usage);
+            };
             let url = fetch_remote_api_url(ctx, &uuid).await?;
             (url, tok)
         }
@@ -205,13 +212,11 @@ async fn test_endpoint(
         .coded(Code::Usage);
     }
 
-    let me_resp = ctx
-        .client
-        .get(format!("{}/me", base_url))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .with_context(|| format!("Could not reach {}/me", base_url))?;
+    let me_url = format!("{}/me", base_url);
+    let me_resp = match ctx.client.get(&me_url).bearer_auth(&token).send().await {
+        Ok(resp) => resp,
+        Err(err) => return Err(err).context(format!("Could not reach {me_url}")),
+    };
 
     if !me_resp.status().is_success() {
         let status = me_resp.status();
@@ -272,13 +277,16 @@ async fn test_endpoint(
 /// predates `/v1`, and 503 means the node is unbound.
 async fn require_v1_surface(ctx: &KnaixContext, base: &str) -> Result<()> {
     let url = format!("{}/v1/me", base);
-    let response = ctx.client.get(&url).send().await.with_context(|| {
-        format!(
-            "Could not reach the local node at {}. Is it running? Try '{}'.",
-            base,
-            crate::brand::cmd("local up")
-        )
-    })?;
+    let response = match ctx.client.get(&url).send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            return Err(err).context(format!(
+                "Could not reach the local node at {}. Is it running? Try '{}'.",
+                base,
+                crate::brand::cmd("local up")
+            ));
+        }
+    };
 
     match response.status().as_u16() {
         404 => Err(anyhow!(
@@ -320,22 +328,21 @@ async fn fetch_remote_api_url(ctx: &KnaixContext, uuid: &str) -> Result<String> 
         .await
         .context("The API returned connection details this version cannot read")?;
 
-    connection.urls.api.ok_or_else(|| {
-        anyhow!(
+    match connection.urls.api {
+        Some(endpoint) => Ok(endpoint),
+        None => Err(anyhow!(
             "That node has no /v1 API endpoint. It is running a build older than the \
              Node Runtime that serves one; provision or upgrade it first."
-        )
-    })
+        )),
+    }
 }
 
 async fn fetch_models(ctx: &KnaixContext, base_url: &str, token: &str) -> Result<Vec<String>> {
-    let resp = ctx
-        .client
-        .get(format!("{}/models", base_url))
-        .bearer_auth(token)
-        .send()
-        .await
-        .with_context(|| format!("Could not reach {}/models", base_url))?;
+    let models_url = format!("{}/models", base_url);
+    let resp = match ctx.client.get(&models_url).bearer_auth(token).send().await {
+        Ok(resp) => resp,
+        Err(err) => return Err(err).context(format!("Could not reach {models_url}")),
+    };
     if !resp.status().is_success() {
         return Ok(Vec::new());
     }
@@ -501,6 +508,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not bound"));
+
+        // Unreachable endpoints report actionable network context.
+        let unreachable = require_v1_surface(&ctx, "http://127.0.0.1:9")
+            .await
+            .unwrap_err();
+        assert!(unreachable.to_string().contains("Could not reach"));
+        assert!(fetch_models(&ctx, "http://127.0.0.1:9/v1", "kvk_test")
+            .await
+            .is_err());
+
+        // Non-200 /models degrades cleanly to an empty list.
+        assert!(
+            fetch_models(&ctx, &format!("{}/v1", old_api.url), "kvk_test")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -704,5 +728,76 @@ mod tests {
         .await
         .unwrap_err();
         assert!(unauth.to_string().contains("/me"));
+
+        // Non-200 /connection maps status cleanly.
+        let forbidden = crate::testing::fake_api(vec![(
+            "GET /api/nodes/33333333-3333-4333-8333-333333333333/connection",
+            403,
+            serde_json::json!({ "error": "forbidden" }),
+        )])
+        .await;
+        ctx.config.api_url = forbidden.url.clone();
+        let err = fetch_remote_api_url(&ctx, uuid).await.unwrap_err();
+        assert_eq!(crate::exit::code_of(&err), Code::for_status(403));
+
+        // Empty models list renders cleanly in `knaix api test`.
+        let empty_models = crate::testing::fake_api(vec![
+            (
+                "GET /api/instances",
+                200,
+                serde_json::json!({
+                    "data": [{ "id": uuid, "name": "prod-1", "state": "running" }]
+                }),
+            ),
+            (
+                "GET /api/nodes/33333333-3333-4333-8333-333333333333/connection",
+                200,
+                serde_json::json!({ "urls": { "api": format!("{}/v1", forbidden.url) } }),
+            ),
+            (
+                "GET /v1/me",
+                200,
+                serde_json::json!({
+                    "key_id": "k-2",
+                    "scopes": ["chat"],
+                    "node": "prod-1",
+                    "tier": "Pro",
+                    "instance_id": uuid
+                }),
+            ),
+            (
+                "GET /v1/models",
+                200,
+                serde_json::json!({ "object": "list", "data": [] }),
+            ),
+        ])
+        .await;
+        // Point urls.api at empty_models itself.
+        let hosted_ok = crate::testing::fake_api(vec![
+            (
+                "GET /api/instances",
+                200,
+                serde_json::json!({
+                    "data": [{ "id": uuid, "name": "prod-1", "state": "running" }]
+                }),
+            ),
+            (
+                "GET /api/nodes/33333333-3333-4333-8333-333333333333/connection",
+                200,
+                serde_json::json!({ "urls": { "api": format!("{}/v1", empty_models.url) } }),
+            ),
+        ])
+        .await;
+        ctx.config.api_url = hosted_ok.url.clone();
+        dispatch(
+            &ctx,
+            ApiAction::Test {
+                node_id: Some(uuid.into()),
+                key: Some("kvk_good".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
     }
 }
