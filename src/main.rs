@@ -215,18 +215,19 @@ enum Commands {
         no_rerank: bool,
     },
 
-    /// Ingest a file or directory into a node's knowledge base
+    /// Ingest one or more files, directories, URLs, or stdin ('-') into a node
     Upload {
         /// The node to ingest into (falls back to the default)
         #[clap(short = 'n', long = "node-id")]
         node_id: Option<String>,
 
-        /// Path to the file or directory to ingest, or '-' for standard input
-        file_path: String,
+        /// Path(s) to files or directories, http(s) URL(s), or '-' for standard input
+        #[clap(value_name = "PATH_OR_URL", required = true)]
+        file_paths: Vec<String>,
 
-        /// Name to file piped input under (only with '-')
-        #[clap(long, default_value = "stdin.md")]
-        name: String,
+        /// Name to file piped input or a single URL under (default for '-': stdin.md)
+        #[clap(long)]
+        name: Option<String>,
 
         /// Only ingest files matching these glob patterns (repeatable)
         #[clap(long)]
@@ -1233,7 +1234,7 @@ async fn run() -> Result<()> {
         }
         Commands::Upload {
             node_id,
-            file_path,
+            file_paths,
             name,
             include,
             exclude,
@@ -1250,10 +1251,25 @@ async fn run() -> Result<()> {
                 allow_secrets,
             };
 
-            if stdin_arg::is_stdin(&file_path) {
+            let has_stdin = file_paths.iter().any(|p| stdin_arg::is_stdin(p));
+            if has_stdin && file_paths.len() > 1 {
+                return Err(anyhow!(
+                    "Standard input ('-') cannot be combined with other upload paths."
+                ))
+                .coded(exit::Code::Usage);
+            }
+            if name.is_some() && file_paths.len() > 1 {
+                return Err(anyhow!(
+                    "--name applies to a single piped input ('-') or a single URL."
+                ))
+                .coded(exit::Code::Usage);
+            }
+
+            if has_stdin {
                 // The name is checked before anything is read, so a bad one
                 // fails on the argument rather than after consuming the pipe.
-                let checked = stdin_arg::checked_name("--name", &name)?.to_string();
+                let raw_name = name.as_deref().unwrap_or("stdin.md");
+                let checked = stdin_arg::checked_name("--name", raw_name)?.to_string();
                 if dry_run {
                     println!("  {} {}", "would ingest".dimmed(), checked);
                 } else {
@@ -1280,15 +1296,57 @@ async fn run() -> Result<()> {
                     }
                 }
             } else {
-                // Planning is entirely local: which files qualify is decided by
-                // the directory and the filters. Doing it first means --dry-run
-                // needs no node, and a bad path is reported as a bad path
-                // rather than as whatever the node happened to say.
-                let plan = nodes::plan_upload(&ctx, &file_path, &opts)?;
+                // Validate every target locally before resolving a node, so a
+                // bad path, bad URL, or credential-bearing URL fails fast and
+                // --dry-run needs no network or session.
+                let checked_name = match name.as_deref() {
+                    Some(n) => Some(stdin_arg::checked_name("--name", n)?.to_string()),
+                    None => None,
+                };
+                enum PlannedItem {
+                    Url(String),
+                    Path(String, nodes::UploadPlan),
+                }
+                let mut items = Vec::with_capacity(file_paths.len());
+                for raw in &file_paths {
+                    if nodes::looks_like_url(raw) {
+                        let valid = nodes::validate_upload_url(raw, allow_secrets)?;
+                        items.push(PlannedItem::Url(valid));
+                    } else {
+                        let plan = nodes::plan_upload(&ctx, raw, &opts)?;
+                        items.push(PlannedItem::Path(raw.clone(), plan));
+                    }
+                }
+
                 if dry_run {
-                    nodes::report_plan(&plan, &file_path);
+                    for item in &items {
+                        match item {
+                            PlannedItem::Url(u) => {
+                                nodes::report_url_dry_run(u, checked_name.as_deref());
+                            }
+                            PlannedItem::Path(raw, plan) => {
+                                nodes::report_plan(plan, raw);
+                            }
+                        }
+                    }
                 } else if let Some(target) = nodes::resolve_target(&ctx, node_id.clone()).await? {
-                    nodes::upload(&ctx, &target, &file_path, plan, replace).await?;
+                    for item in items {
+                        match item {
+                            PlannedItem::Url(u) => {
+                                nodes::upload_url(
+                                    &ctx,
+                                    &target,
+                                    &u,
+                                    checked_name.as_deref(),
+                                    replace,
+                                )
+                                .await?;
+                            }
+                            PlannedItem::Path(raw, plan) => {
+                                nodes::upload(&ctx, &target, &raw, plan, replace).await?;
+                            }
+                        }
+                    }
                 }
             }
         }

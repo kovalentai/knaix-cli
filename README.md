@@ -159,7 +159,7 @@ leave` stops the machine and removes it from your account.
 | `knaix init`     | Write a `.knaix.toml` so a repository remembers its node and what to ingest. |
 | `knaix repl`     | Start an interactive chat session with a node.        |
 | `knaix chat`     | Ask a node one question and print the grounded answer.|
-| `knaix upload`   | Ingest a file or directory into a node's knowledge base. |
+| `knaix upload`   | Ingest one or more files, directories, http(s) URLs, or stdin (`-`) into a node's knowledge base. |
 | `knaix memory`   | List or read the notes saved with `/remember`.        |
 | `knaix mcp`      | Print the MCP client config that points Claude Code, Claude Desktop or Cursor at a node. |
 | `knaix device`   | Lend this machine to a pooled model (`join`, `status`, `ls`, `logs`, `rekey`, `leave`). |
