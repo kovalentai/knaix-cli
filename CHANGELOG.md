@@ -2,6 +2,24 @@
 
 All notable changes to the Knaix CLI will be documented in this file.
 
+## [0.9.0] - 2026-12-05
+
+This release focuses on daily-driver onboarding and ecosystem integration: a guided first-run command (`knaix start`), one-command MCP editor wiring with additive local keys (`knaix mcp install`), URL and multi-target ingestion (`knaix upload`), an OpenAI-compatible API helper (`knaix api`), and a global `--verbose` flag. Nothing is removed or renamed, so existing scripts need no changes before upgrading.
+
+### Added
+
+- **`knaix start [PATH_OR_URL]` moves a new user from zero to a cited answer over their own document in one command.** Reuses a running local node or launches `knaix local setup` with no account needed, cleans Finder/terminal drag-and-drop paths (quotes, `file://` URIs, and backslash-escaped spaces), accepts pasted `http(s)` URLs or readable documents in the current folder (filtered by the secret guard), suggests a starter question from the ingested document name, and streams a cited answer. Supports `--question`, `-n/--node-id`, `--allow-secrets`, and `-o json`.
+- **`knaix mcp install <client>`, `uninstall <client>`, and `clients` wire editors directly to a node.** Supports Claude Code, Cursor, VS Code, Windsurf, and Claude Desktop with `--scope user|project`, `--path`, `--name`, `--key` / `KNAIX_MCP_KEY` for hosted nodes, `--dry-run`, `--replace-keys`, and `-o json`. Safe JSON merges preserve unrelated settings and refuse malformed config files instead of overwriting.
+- **Additive local API keys across editors and tools.** Local key SHA-256 digests (never raw tokens) are recorded in `~/.knaix/local.json`, so wiring a second editor or running `knaix api` keeps previously configured clients working, and `knaix mcp uninstall` revokes only that client's key.
+- **`knaix api` exports OpenAI-compatible `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL` settings, and `knaix api test` verifies `/v1/me` and `/v1/models` live.** Supports human output with a `curl` snippet, `--shell` (POSIX-quoted exports for `eval "$(knaix api --shell)"`), `--dotenv`, `--replace-keys`, and `-o json`.
+- **URL and multi-target ingestion in `knaix upload`.** Accepts one or more local files, directories, or `http(s)` URLs in one command, validating targets locally before resolving a node and honoring `--name` (for stdin or a single URL), `--replace`, and `--dry-run` across local and hosted nodes.
+- **Global `--verbose` flag prints engineering diagnostics (endpoints, node state, file counts, timings) to stderr.** Keeps `-v` bound to `--version` and stays silent under `--quiet` and `-o json`.
+
+### Security
+
+- **`knaix upload` and `knaix start` refuse URLs containing embedded user/password credentials (`https://user:pass@...`) with exit code 6 (`Denied`) unless `--allow-secrets` is passed.**
+- **Editor config files written by `knaix mcp install` and `uninstall` use atomic `0o600` private writes.**
+
 ## [0.8.0] - 2026-12-05
 
 This release turns `knaix` into a complete daily workstation CLI for Private AI Infrastructure: direct knowledge-base search (`knaix search` and REPL `/search`), live directory sync (`knaix watch`), multi-environment contexts (`knaix context` and `knaix whoami`), live A2A mesh telemetry (`knaix trace`), pre-upload secret protection, and enterprise custom CA support (`KNAIX_CA_CERT`). Nothing is removed or renamed, so existing scripts need no changes before upgrading.
