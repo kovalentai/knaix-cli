@@ -54,7 +54,10 @@ pub use search::{print_search_results, search, SearchOptions};
 use upload::stream_local_ingest_body;
 #[cfg(test)]
 use upload::upload_local;
-pub use upload::{plan_upload, report_plan, upload, upload_single_file, UploadOptions};
+pub use upload::{
+    looks_like_url, plan_upload, report_plan, report_url_dry_run, upload, upload_single_file,
+    upload_url, validate_upload_url, UploadOptions, UploadPlan,
+};
 pub use watch::{watch, WatchOptions};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
