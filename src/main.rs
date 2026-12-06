@@ -1,3 +1,4 @@
+mod api;
 mod ask;
 mod bench;
 mod brand;
@@ -664,6 +665,32 @@ enum Commands {
         /// Install a specific published version (e.g. 0.7.0)
         #[clap(long)]
         version: Option<String>,
+    },
+
+    /// Print OpenAI-compatible API settings (OPENAI_BASE_URL / OPENAI_API_KEY) for a node
+    #[clap(args_conflicts_with_subcommands = true)]
+    Api {
+        #[clap(subcommand)]
+        action: Option<api::ApiAction>,
+
+        /// The node to configure for (falls back to the default)
+        node_id: Option<String>,
+
+        /// The node to configure for, as a flag for symmetry with chat and upload
+        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        node: Option<String>,
+
+        /// Print POSIX shell export lines for `eval "$(knaix api --shell)"`
+        #[clap(long, conflicts_with = "dotenv")]
+        shell: bool,
+
+        /// Print KEY=VALUE lines suitable for a .env file
+        #[clap(long)]
+        dotenv: bool,
+
+        /// Revoke other local keys instead of keeping previously wired clients working
+        #[clap(long)]
+        replace_keys: bool,
     },
 
     /// Configure an editor or print the MCP client config that points at a node
@@ -1859,6 +1886,30 @@ async fn run() -> Result<()> {
             clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
             return Ok(());
         }
+        Commands::Api {
+            action,
+            node_id,
+            node,
+            shell,
+            dotenv,
+            replace_keys,
+        } => {
+            let fallback = project_node(None, project.as_ref());
+            match action {
+                Some(act) => api::dispatch(&ctx, act, fallback).await?,
+                None => {
+                    api::run(
+                        &ctx,
+                        project_node(node_id.or(node), project.as_ref()),
+                        shell,
+                        dotenv,
+                        replace_keys,
+                    )
+                    .await?;
+                }
+            }
+        }
+
         Commands::Mcp {
             action,
             node_id,
