@@ -566,6 +566,178 @@ pub(super) fn report_dry_run(queue: &[PathBuf], summary: &UploadSummary, base: &
     println!();
 }
 
+/// True when `input` looks like an HTTP(S) URL rather than a local path.
+pub fn looks_like_url(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Validate a URL for ingestion.
+///
+/// Refuses malformed URLs with `Code::Usage` and refuses URLs that embed
+/// credentials (`https://user:pass@host/...`) with `Code::Denied` unless
+/// `allow_secrets` is set, because the URL itself becomes the stored document
+/// source label.
+pub fn validate_upload_url(raw: &str, allow_secrets: bool) -> Result<String> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| anyhow!("Invalid URL '{}': {}", raw, e))
+        .coded(Code::Usage)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(anyhow!(
+            "Unsupported URL scheme '{}' (expected http or https).",
+            parsed.scheme()
+        ))
+        .coded(Code::Usage);
+    }
+    if parsed.host_str().is_none() {
+        return Err(anyhow!("Invalid URL '{}': missing host.", raw)).coded(Code::Usage);
+    }
+    if !allow_secrets && (!parsed.username().is_empty() || parsed.password().is_some()) {
+        return Err(anyhow!(
+            "Refusing to ingest URL with embedded credentials. Remove the user/password from the URL or pass --allow-secrets to override."
+        ))
+        .coded(Code::Denied);
+    }
+    Ok(parsed.to_string())
+}
+
+/// Report a URL dry-run without touching the network.
+pub fn report_url_dry_run(url: &str, custom_name: Option<&str>) {
+    match custom_name {
+        Some(name) => println!("  {} {} (as {})", "would ingest".dimmed(), url, name),
+        None => println!("  {} {}", "would ingest".dimmed(), url),
+    }
+}
+
+/// Ingest a web page or document URL into a local or hosted node.
+///
+/// SSRF checks run on the node (local) or control plane (hosted). When
+/// `replace` is set, any previously ingested document under the same label is
+/// removed only after the new ingest succeeds.
+pub async fn upload_url(
+    ctx: &KnaixContext,
+    target: &Target,
+    raw_url: &str,
+    custom_name: Option<&str>,
+    replace: bool,
+) -> Result<u64> {
+    let source_label = custom_name.unwrap_or(raw_url);
+    let superseded = superseded_by(ctx, target, source_label, replace).await;
+
+    let result = match target {
+        Target::Local { base, instance_id } => {
+            upload_url_local(ctx, base, instance_id, raw_url, custom_name).await
+        }
+        Target::Remote { uuid } => upload_url_remote(ctx, uuid, raw_url).await,
+    };
+
+    if result.is_ok() {
+        remove_superseded(ctx, target, &superseded, source_label).await;
+    }
+    result
+}
+
+async fn upload_url_local(
+    ctx: &KnaixContext,
+    base: &str,
+    instance_id: &str,
+    raw_url: &str,
+    custom_name: Option<&str>,
+) -> Result<u64> {
+    ctx.info(&format!(
+        "\n  {} {}",
+        "Ingesting".cyan(),
+        raw_url.bold().white()
+    ));
+
+    let mut payload = serde_json::json!({
+        "instance_id": instance_id,
+        "url": raw_url,
+    });
+    if let Some(name) = custom_name {
+        payload["filename"] = serde_json::Value::String(name.to_string());
+    }
+
+    let resp = ctx
+        .client
+        .post(format!("{}/api/kb/ingest", base))
+        .timeout(Duration::from_secs(180))
+        .json(&payload)
+        .send()
+        .await
+        .context("Could not reach the local node. Is it running? Try 'knaix local status'.")?;
+
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = body["message"]
+            .as_str()
+            .or_else(|| body["error"].as_str())
+            .unwrap_or("unknown error");
+        return Err(anyhow!("URL ingest failed: HTTP {} - {}", status, detail))
+            .coded(Code::for_status(status.as_u16()));
+    }
+
+    let chunks = body["chunkCount"].as_u64().unwrap_or(0);
+    let label = custom_name
+        .or_else(|| body["source"].as_str())
+        .unwrap_or(raw_url);
+    ctx.info(&format!(
+        "  {} {} ingested ({} chunk{}), embedded by {}.",
+        "\u{2713}".green(),
+        label.white(),
+        chunks,
+        if chunks == 1 { "" } else { "s" },
+        body["embeddingProvider"]
+            .as_str()
+            .unwrap_or("the node")
+            .dimmed()
+    ));
+    Ok(chunks)
+}
+
+async fn upload_url_remote(ctx: &KnaixContext, uuid: &str, raw_url: &str) -> Result<u64> {
+    let token = ctx.get_token()?;
+    ctx.info(&format!(
+        "\n  {} {}",
+        "Ingesting".cyan(),
+        raw_url.bold().white()
+    ));
+
+    let endpoint = format!("{}/api/knowledge/{}/documents", ctx.config.api_url, uuid);
+    let resp = ctx
+        .client
+        .post(&endpoint)
+        .header(AUTHORIZATION, format!("Bearer {}", token))
+        .timeout(Duration::from_secs(180))
+        .json(&serde_json::json!({ "url": raw_url }))
+        .send()
+        .await
+        .context("Networking error during URL upload")?;
+
+    let status = resp.status();
+    let data: serde_json::Value = resp.json().await.unwrap_or_default();
+    if status.is_success() && data["success"].as_bool().unwrap_or(false) {
+        let chunks = data["data"]["chunkCount"].as_u64().unwrap_or(0);
+        let label = data["data"]["source"]["name"].as_str().unwrap_or(raw_url);
+        ctx.info(&format!(
+            "  {} {} ingested ({} chunk{}).",
+            "\u{2713}".green(),
+            label.white(),
+            chunks,
+            if chunks == 1 { "" } else { "s" }
+        ));
+        Ok(chunks)
+    } else {
+        let err = data["error"]
+            .as_str()
+            .or_else(|| data["message"].as_str())
+            .unwrap_or("Unknown error");
+        Err(anyhow!("URL upload failed: HTTP {} - {}", status, err))
+            .coded(Code::for_status(status.as_u16()))
+    }
+}
+
 pub(super) fn report_summary(summary: &UploadSummary) {
     println!(
         "\n{} Ingested {} file(s), {} chunk(s).",
@@ -585,4 +757,141 @@ pub(super) fn report_summary(summary: &UploadSummary) {
         println!("  {} {}: {}", "✗".red(), name, err);
     }
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_and_validates_http_urls() {
+        assert!(looks_like_url("https://example.com/docs"));
+        assert!(looks_like_url("HTTP://example.com"));
+        assert!(!looks_like_url("./docs"));
+        assert!(!looks_like_url("-"));
+
+        assert_eq!(
+            validate_upload_url("https://example.com/spec.md", false).unwrap(),
+            "https://example.com/spec.md"
+        );
+
+        let bad = validate_upload_url("http://", false).unwrap_err();
+        assert_eq!(crate::exit::code_of(&bad), Code::Usage);
+
+        let bad_scheme = validate_upload_url("file:///etc/passwd", false).unwrap_err();
+        assert_eq!(crate::exit::code_of(&bad_scheme), Code::Usage);
+
+        let creds = validate_upload_url("https://alice:secret@example.com/doc", false).unwrap_err();
+        assert_eq!(crate::exit::code_of(&creds), Code::Denied);
+
+        assert!(validate_upload_url("https://alice:secret@example.com/doc", true).is_ok());
+
+        // Dry run formatters stay panic-free.
+        report_url_dry_run("https://example.com/doc", None);
+        report_url_dry_run("https://example.com/doc", Some("spec.md"));
+    }
+
+    #[tokio::test]
+    async fn uploads_url_to_local_node_with_optional_name_and_error_mapping() {
+        let api = crate::testing::fake_api(vec![(
+            "POST /api/kb/ingest",
+            200,
+            serde_json::json!({
+                "chunkCount": 7,
+                "embeddingProvider": "onnx:arctic-embed-s",
+                "source": "spec.md"
+            }),
+        )])
+        .await;
+
+        let ctx = KnaixContext::new("text".to_string());
+        let target = Target::Local {
+            base: api.url.clone(),
+            instance_id: "inst-1".to_string(),
+        };
+        let chunks = upload_url(
+            &ctx,
+            &target,
+            "https://example.com/spec.md",
+            Some("spec.md"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(chunks, 7);
+
+        let post_calls: Vec<_> = api
+            .calls()
+            .into_iter()
+            .filter(|c| c.route == "POST /api/kb/ingest")
+            .collect();
+        assert_eq!(post_calls.len(), 1);
+        assert_eq!(post_calls[0].body["instance_id"], "inst-1");
+        assert_eq!(post_calls[0].body["url"], "https://example.com/spec.md");
+        assert_eq!(post_calls[0].body["filename"], "spec.md");
+
+        // Error response maps cleanly to the matching exit code.
+        let failing = crate::testing::fake_api(vec![(
+            "POST /api/kb/ingest",
+            403,
+            serde_json::json!({ "error": "ssrf_blocked", "message": "private address blocked" }),
+        )])
+        .await;
+        let fail_target = Target::Local {
+            base: failing.url.clone(),
+            instance_id: "inst-1".to_string(),
+        };
+        let err = upload_url(&ctx, &fail_target, "http://169.254.169.254", None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::exit::code_of(&err), Code::for_status(403));
+        assert!(err.to_string().contains("private address blocked"));
+    }
+
+    #[tokio::test]
+    async fn uploads_url_to_hosted_node_and_handles_failure() {
+        let uuid = "22222222-2222-4222-8222-222222222222";
+        let api = crate::testing::fake_api(vec![(
+            "POST /api/knowledge/22222222-2222-4222-8222-222222222222/documents",
+            200,
+            serde_json::json!({
+                "success": true,
+                "data": { "chunkCount": 4, "source": { "name": "https://example.com/a" } }
+            }),
+        )])
+        .await;
+
+        let mut ctx = KnaixContext::new("text".to_string());
+        ctx.config.api_url = api.url.clone();
+        ctx.config.token = Some("tok-123".to_string());
+
+        let target = Target::Remote {
+            uuid: uuid.to_string(),
+        };
+        let chunks = upload_url(&ctx, &target, "https://example.com/a", None, false)
+            .await
+            .unwrap();
+        assert_eq!(chunks, 4);
+        let post = api
+            .calls()
+            .into_iter()
+            .find(|c| {
+                c.route == "POST /api/knowledge/22222222-2222-4222-8222-222222222222/documents"
+            })
+            .expect("expected POST document ingest call");
+        assert_eq!(post.body["url"], "https://example.com/a");
+        assert_eq!(post.auth.as_deref(), Some("Bearer tok-123"));
+
+        let failing = crate::testing::fake_api(vec![(
+            "POST /api/knowledge/22222222-2222-4222-8222-222222222222/documents",
+            400,
+            serde_json::json!({ "success": false, "error": "No extractable text" }),
+        )])
+        .await;
+        ctx.config.api_url = failing.url.clone();
+        let err = upload_url(&ctx, &target, "https://example.com/empty", None, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("No extractable text"));
+    }
 }
