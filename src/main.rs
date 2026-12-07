@@ -16,6 +16,7 @@ mod markdown;
 mod mcp;
 mod model_server;
 mod nodes;
+mod pool;
 mod project;
 mod redact;
 mod repl;
@@ -526,6 +527,12 @@ enum Commands {
         action: device::DeviceAction,
     },
 
+    /// Account-free LAN compute pooling: split large models across your own machines
+    Pool {
+        #[clap(subcommand)]
+        action: pool::PoolAction,
+    },
+
     /// Check everything a command needs, and say what to do about what is wrong
     Doctor {
         /// The node to diagnose (falls back to the default)
@@ -582,6 +589,22 @@ enum Commands {
         /// Remove benchmark documents left behind by an earlier interrupted run
         #[clap(long)]
         sweep: bool,
+
+        /// Benchmark the local LAN compute pool instead of a single node
+        #[clap(long)]
+        pool: bool,
+
+        /// Model label to evaluate when --pool is set
+        #[clap(long, default_value = "llama-3.3-70b-q4", requires = "pool")]
+        model: String,
+
+        /// Model weights size in GiB when --pool is set
+        #[clap(long, default_value_t = 42.5, requires = "pool")]
+        weights_gib: f64,
+
+        /// Context length in tokens when --pool is set
+        #[clap(long, default_value_t = 8192, requires = "pool")]
+        context: u64,
     },
 
     /// Check that a node retrieves and cites correctly, using a bundled corpus
@@ -1818,6 +1841,7 @@ async fn run() -> Result<()> {
             LocalAction::Disconnect => local::disconnect().await?,
         },
         Commands::Device { action } => device::dispatch(&ctx, action).await?,
+        Commands::Pool { action } => pool::dispatch(&ctx, action).await?,
         Commands::Up => {
             nodes::up(&ctx).await?;
         }
@@ -1857,10 +1881,24 @@ async fn run() -> Result<()> {
             no_ingest,
             keep,
             sweep,
+            pool,
+            model,
+            weights_gib,
+            context,
         } => {
-            let node_id = project_node(node.or(node_id), project.as_ref());
-            if let Some(target) = nodes::resolve_target(&ctx, node_id.clone()).await? {
-                bench::run(&ctx, &target, runs, no_ingest, keep, sweep).await?;
+            if pool {
+                pool::bench::run_pool_bench(
+                    &model,
+                    weights_gib,
+                    context,
+                    ctx.output_format == "json",
+                )
+                .await?;
+            } else {
+                let node_id = project_node(node.or(node_id), project.as_ref());
+                if let Some(target) = nodes::resolve_target(&ctx, node_id.clone()).await? {
+                    bench::run(&ctx, &target, runs, no_ingest, keep, sweep).await?;
+                }
             }
         }
         Commands::Selftest {
