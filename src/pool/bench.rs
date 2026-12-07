@@ -115,7 +115,7 @@ pub async fn run_pool_bench(
     let devices: Vec<PoolDeviceBench> = state
         .devices
         .iter()
-        .zip(reachable_map.into_iter())
+        .zip(reachable_map)
         .map(|(d, reachable)| {
             let share = plan
                 .selected
