@@ -286,9 +286,29 @@ fn local(home: &Path, args: &[&str]) -> Run {
 fn without_docker_the_node_cannot_start_and_says_what_to_do() {
     let home = scratch_home("no-docker");
 
-    let up = local(&home, &["up"]);
-    assert_eq!(up.code, 7, "{}", up.err);
-    assert!(up.err.contains("Docker is not installed"), "{}", up.err);
+    let up_auto = local(&home, &["up"]);
+    assert_eq!(up_auto.code, 7, "{}", up_auto.err);
+    assert!(
+        up_auto.err.contains("No container runtime found"),
+        "{}",
+        up_auto.err
+    );
+
+    let up_docker = run(knaix(&home).args(["local", "up", "--docker"]));
+    assert_eq!(up_docker.code, 7, "{}", up_docker.err);
+    assert!(
+        up_docker.err.contains("Docker is not installed"),
+        "{}",
+        up_docker.err
+    );
+
+    let up_podman = run(knaix(&home).args(["local", "up", "--podman"]));
+    assert_eq!(up_podman.code, 7, "{}", up_podman.err);
+    assert!(
+        up_podman.err.contains("Podman is not installed"),
+        "{}",
+        up_podman.err
+    );
 
     let docker = docker(&home);
     docker.set("daemon-down", "");
@@ -889,7 +909,7 @@ fn status_says_whether_the_node_runs_answers_and_with_what() {
     let empty: Value = serde_json::from_str(&status("json").out).unwrap();
     assert_eq!(
         empty,
-        json!({"running": false, "healthy": false, "state": null, "engine": null, "pid": null, "url": null,
+        json!({"running": false, "healthy": false, "state": null, "engine": null, "containerRuntime": null, "pid": null, "url": null,
                "modelUrl": null, "model": null, "instanceId": null, "image": null})
     );
 
@@ -902,7 +922,7 @@ fn status_says_whether_the_node_runs_answers_and_with_what() {
     let full: Value = serde_json::from_str(&status("json").out).unwrap();
     assert_eq!(
         full,
-        json!({"running": true, "healthy": true, "state": "running", "engine": "container", "pid": null,
+        json!({"running": true, "healthy": true, "state": "running", "engine": "container", "containerRuntime": null, "pid": null,
                "url": format!("http://127.0.0.1:{}", node.port),
                "modelUrl": "http://localhost:11434", "model": "llama3",
                "instanceId": INSTANCE, "image": IMAGE})

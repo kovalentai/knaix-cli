@@ -792,13 +792,27 @@ enum LocalAction {
         #[clap(long)]
         pull: bool,
 
-        /// Run the local node natively without Docker (default)
-        #[clap(long, conflicts_with = "container")]
+        /// Run the local node natively without Docker or Podman (default)
+        #[clap(long, conflicts_with_all = ["container", "docker", "podman"])]
         native: bool,
 
-        /// Run the local node inside a Docker/Podman container instead of natively
-        #[clap(long, alias = "docker", conflicts_with = "native")]
-        container: bool,
+        /// Run inside a container; auto-detects docker or podman, or accepts docker|podman
+        #[clap(
+            long,
+            value_name = "RUNTIME",
+            num_args = 0..=1,
+            default_missing_value = "auto",
+            conflicts_with_all = ["native", "docker", "podman"]
+        )]
+        container: Option<String>,
+
+        /// Run inside a Docker container (shorthand for --container=docker)
+        #[clap(long, conflicts_with_all = ["native", "container", "podman"])]
+        docker: bool,
+
+        /// Run inside a Podman container (shorthand for --container=podman)
+        #[clap(long, conflicts_with_all = ["native", "container", "docker"])]
+        podman: bool,
     },
 
     /// Pick the model that answers, and start the node if it is not running
@@ -1787,17 +1801,12 @@ async fn run() -> Result<()> {
                 pull,
                 native,
                 container,
+                docker,
+                podman,
             } => {
-                local::up(
-                    port,
-                    model_url,
-                    model,
-                    mock,
-                    generation_timeout,
-                    pull,
-                    local::resolve_engine(native, container),
-                )
-                .await?
+                let mode =
+                    local::resolve_launch_mode(native, container.as_deref(), docker, podman)?;
+                local::up(port, model_url, model, mock, generation_timeout, pull, mode).await?
             }
             LocalAction::Setup => local::setup().await?,
             LocalAction::Reset { yes } => local::reset(yes).await?,

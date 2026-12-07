@@ -1574,6 +1574,7 @@ mod tests {
             instance_id: instance_id.to_string(),
             image: "img".to_string(),
             engine: local::LocalEngine::Container,
+            container_runtime: None,
             pid: None,
             data_dir: None,
             model_url: None,

@@ -400,28 +400,30 @@ async fn check_auth(
 
 fn check_docker(intent: &Intent) -> Check {
     use crate::local::Probe;
-    match crate::local::docker_version(crate::local::PROBE_WAIT) {
-        Probe::Answered(v) => Check::ok("docker", format!("server {v}")),
-        // Docker took the question and never answered. Naming that is the
+    let (rt, probe) = crate::local::container_runtime_version(crate::local::PROBE_WAIT);
+    match probe {
+        Probe::Answered(v) => Check::ok("container runtime", format!("{} {v}", rt.binary())),
+        // The runtime took the question and never answered. Naming that is the
         // point: it is a state the other commands hang in rather than report.
         Probe::Unresponsive => Check::warn(
-            "docker",
+            "container runtime",
             format!(
-                "did not answer within {}s; the daemon may be wedged",
+                "{} did not answer within {}s; the daemon may be wedged",
+                rt.label(),
                 crate::local::PROBE_WAIT.as_secs()
             ),
-            Some("restart Docker".to_string()),
+            Some(format!("restart {}", rt.label())),
         ),
-        // Only the local node needs it, so this is never a failure on its own:
-        // the target check below is what reports an unusable local setup.
+        // Native mode needs neither Docker nor Podman, so this is never a
+        // failure on its own.
         Probe::Absent if matches!(intent, Intent::Local) => Check::warn(
-            "docker",
-            "not available, and the default node is the local one",
-            Some("start Docker Desktop, or install Docker".to_string()),
+            "container runtime",
+            "neither Docker nor Podman available (native 'knaix local up' works without containers)",
+            None,
         ),
         Probe::Absent => Check::warn(
-            "docker",
-            "not available (only 'knaix local' needs it)",
+            "container runtime",
+            "not available (optional; only '--container', '--docker', or '--podman' needs it)",
             None,
         ),
     }

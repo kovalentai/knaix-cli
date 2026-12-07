@@ -635,6 +635,7 @@ mod tests {
             instance_id: "inst-start".to_string(),
             image: "img".to_string(),
             engine: crate::local::LocalEngine::Container,
+            container_runtime: None,
             pid: None,
             data_dir: None,
             model_url: None,

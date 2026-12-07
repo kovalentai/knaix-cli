@@ -1,8 +1,75 @@
 use super::*;
 
+/// Supported OCI container engines when running in container mode.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerRuntime {
+    Docker,
+    Podman,
+}
+
+impl ContainerRuntime {
+    /// Executable name invoked on PATH.
+    pub fn binary(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+        }
+    }
+
+    /// Human-readable name for error and status messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Docker => "Docker",
+            Self::Podman => "Podman",
+        }
+    }
+
+    /// Hostname that resolves to the host machine from inside the container.
+    ///
+    /// Docker Desktop provides `host.docker.internal` (mapped via `--add-host`
+    /// on Linux); Podman provides `host.containers.internal` automatically.
+    pub fn host_gateway(self) -> &'static str {
+        match self {
+            Self::Docker => HOST_GATEWAY,
+            Self::Podman => PODMAN_HOST_GATEWAY,
+        }
+    }
+
+    /// Whether Linux needs `--add-host <gateway>:host-gateway` passed to `run`.
+    pub fn needs_add_host(self) -> bool {
+        matches!(self, Self::Docker)
+    }
+
+    /// Go template passed to `<runtime> info --format` to verify daemon health
+    /// and fetch the server/engine version.
+    pub fn info_version_format(self) -> &'static str {
+        match self {
+            Self::Docker => "{{.ServerVersion}}",
+            Self::Podman => "{{.Version.Version}}",
+        }
+    }
+
+    /// Parse a user-supplied runtime name, failing closed on unknown values.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "docker" => Ok(Self::Docker),
+            "podman" => Ok(Self::Podman),
+            other => Err(anyhow!(
+                "Unsupported container runtime '{}'. Use 'docker' or 'podman'.",
+                other
+            ))
+            .coded(Code::Usage),
+        }
+    }
+}
+
 /// Hostname Docker Desktop resolves to the host, and which `--add-host` below
 /// maps on Linux, where it does not exist by default.
 pub(super) const HOST_GATEWAY: &str = "host.docker.internal";
+
+/// Hostname Podman resolves to the host automatically (rootless and rootful).
+pub(super) const PODMAN_HOST_GATEWAY: &str = "host.containers.internal";
 
 /// Host interface the node is published on.
 ///
@@ -27,9 +94,9 @@ pub(super) fn image_matches(recorded: &str, running: &str) -> bool {
     !recorded.trim().is_empty() && recorded.trim() == running.trim()
 }
 
-/// Ask docker what the running container was started from.
-pub(super) fn running_image_matches(recorded: &str) -> bool {
-    match docker(&["inspect", "--format", "{{.Config.Image}}", CONTAINER]) {
+/// Ask the container runtime what the running container was started from.
+pub(super) fn running_image_matches_with(rt: ContainerRuntime, recorded: &str) -> bool {
+    match runtime_cmd(rt, &["inspect", "--format", "{{.Config.Image}}", CONTAINER]) {
         Ok(running) => image_matches(recorded, &running),
         // No answer is not a licence to delete.
         Err(_) => false,
@@ -72,7 +139,9 @@ pub(super) fn published_on_loopback_only(port_output: &str) -> bool {
     saw_binding
 }
 
-/// Rewrite a loopback model URL so the node can actually reach it.
+/// Rewrite a loopback model URL so the node can actually reach it from inside
+/// the given container runtime (`host.docker.internal` or
+/// `host.containers.internal`).
 ///
 /// The node runs in a container, so `127.0.0.1` is the container itself, not
 /// the machine. Someone serving a model on their laptop writes the address they
@@ -82,7 +151,7 @@ pub(super) fn published_on_loopback_only(port_output: &str) -> bool {
 /// rather than failing on.
 ///
 /// Returns the rewritten URL and whether it changed, so the caller can say so.
-pub(super) fn reachable_from_container(raw: &str) -> (String, bool) {
+pub(super) fn reachable_from_container_for(raw: &str, rt: ContainerRuntime) -> (String, bool) {
     let Ok(mut url) = url::Url::parse(raw) else {
         return (raw.to_string(), false);
     };
@@ -93,18 +162,24 @@ pub(super) fn reachable_from_container(raw: &str) -> (String, bool) {
     if !is_loopback {
         return (raw.to_string(), false);
     }
-    if url.set_host(Some(HOST_GATEWAY)).is_err() {
+    if url.set_host(Some(rt.host_gateway())).is_err() {
         return (raw.to_string(), false);
     }
     (url.to_string(), true)
 }
 
 #[cfg(test)]
+pub(super) fn reachable_from_container(raw: &str) -> (String, bool) {
+    reachable_from_container_for(raw, ContainerRuntime::Docker)
+}
+
+#[cfg(test)]
 thread_local! {
-    // Set by `UseDocker`. Unset, a unit test's docker is a path that does not
-    // exist, so no test can inspect or remove a container on the machine
-    // running it.
+    // Set by `UseDocker` / `UsePodman`. Unset, a unit test's binary is a path
+    // that does not exist, so no test can inspect or remove a container on the
+    // machine running it.
     static TEST_DOCKER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_PODMAN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// For a unit test: run `docker` as this stand-in until dropped.
@@ -126,23 +201,138 @@ impl Drop for UseDocker {
     }
 }
 
-/// `docker`, or in a unit test the stand-in it chose.
-pub(super) fn docker_command() -> Command {
+/// For a unit test: run `podman` as this stand-in until dropped.
+#[cfg(all(test, unix))]
+pub(crate) struct UsePodman;
+
+#[cfg(all(test, unix))]
+impl UsePodman {
+    pub(crate) fn new(program: impl Into<PathBuf>) -> Self {
+        TEST_PODMAN.with(|d| *d.borrow_mut() = Some(program.into()));
+        UsePodman
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for UsePodman {
+    fn drop(&mut self) {
+        TEST_PODMAN.with(|d| *d.borrow_mut() = None);
+    }
+}
+
+/// Build a `Command` for the given container runtime (or unit-test stand-in).
+pub(super) fn runtime_command(rt: ContainerRuntime) -> Command {
     #[cfg(test)]
-    let program = TEST_DOCKER
-        .with(|d| d.borrow().clone())
-        .unwrap_or_else(|| PathBuf::from("/nonexistent/docker"));
+    let program = match rt {
+        ContainerRuntime::Docker => TEST_DOCKER
+            .with(|d| d.borrow().clone())
+            .unwrap_or_else(|| PathBuf::from("/nonexistent/docker")),
+        ContainerRuntime::Podman => TEST_PODMAN
+            .with(|d| d.borrow().clone())
+            .unwrap_or_else(|| PathBuf::from("/nonexistent/podman")),
+    };
     #[cfg(not(test))]
-    let program = "docker";
+    let program = rt.binary();
     Command::new(program)
 }
 
-/// Run a docker command, returning stdout on success and stderr on failure.
-pub(super) fn docker(args: &[&str]) -> Result<String> {
-    let out = docker_command()
+/// Parse `KNAIX_CONTAINER_RUNTIME` if set, failing closed on unknown values.
+pub(super) fn env_container_runtime() -> Result<Option<ContainerRuntime>> {
+    match std::env::var("KNAIX_CONTAINER_RUNTIME") {
+        Ok(val) if !val.trim().is_empty() => ContainerRuntime::parse(&val).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Resolve the container runtime to use for `knaix local up --container|--docker|--podman`.
+pub(super) fn resolve_container_runtime(choice: ContainerChoice) -> Result<ContainerRuntime> {
+    if let ContainerChoice::Runtime(rt) = choice {
+        return Ok(rt);
+    }
+    if let Some(rt) = env_container_runtime()? {
+        return Ok(rt);
+    }
+    // Prefer a runtime whose daemon/machine is actively answering.
+    for rt in [ContainerRuntime::Docker, ContainerRuntime::Podman] {
+        if runtime_cmd(rt, &["info", "--format", rt.info_version_format()]).is_ok() {
+            return Ok(rt);
+        }
+    }
+    // Fall back to whichever CLI binary is installed so the availability error
+    // tells the user how to start the runtime they already have.
+    for rt in [ContainerRuntime::Docker, ContainerRuntime::Podman] {
+        if runtime_installed(rt) {
+            return Ok(rt);
+        }
+    }
+    Err(anyhow!(
+        "No container runtime found. Install Docker Desktop (https://docs.docker.com/get-started/get-docker/) \
+         or Podman (https://podman.io/docs/installation), or run natively without containers using 'knaix local up'."
+    ))
+    .coded(Code::Precondition)
+}
+
+/// Check whether the runtime executable exists on PATH (or is overridden in a
+/// unit test) without spawning a potentially wedged process.
+fn runtime_on_path(rt: ContainerRuntime) -> bool {
+    #[cfg(test)]
+    {
+        match rt {
+            ContainerRuntime::Docker => TEST_DOCKER.with(|d| d.borrow().is_some()),
+            ContainerRuntime::Podman => TEST_PODMAN.with(|d| d.borrow().is_some()),
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let bin = rt.binary();
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|dir| {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                if dir.join(format!("{bin}.exe")).is_file() {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+}
+
+/// Determine which container runtime backs the existing (or ambient) local container.
+pub(super) fn active_container_runtime() -> ContainerRuntime {
+    if let Some(rt) = load().and_then(|n| n.container_runtime) {
+        return rt;
+    }
+    if let Ok(Some(rt)) = env_container_runtime() {
+        return rt;
+    }
+    if runtime_on_path(ContainerRuntime::Docker) {
+        return ContainerRuntime::Docker;
+    }
+    if runtime_on_path(ContainerRuntime::Podman) {
+        return ContainerRuntime::Podman;
+    }
+    ContainerRuntime::Docker
+}
+
+/// Run a container runtime command, returning stdout on success and stderr on failure.
+pub(super) fn runtime_cmd(rt: ContainerRuntime, args: &[&str]) -> Result<String> {
+    let out = runtime_command(rt)
         .args(args)
         .output()
-        .context("Could not run docker. Is Docker installed and running?")
+        .with_context(|| {
+            format!(
+                "Could not run {}. Is {} installed and running?",
+                rt.binary(),
+                rt.label()
+            )
+        })
         .coded(Code::Precondition)?;
 
     if out.status.success() {
@@ -152,61 +342,70 @@ pub(super) fn docker(args: &[&str]) -> Result<String> {
     }
 }
 
-/// Run a docker command with its output attached to the terminal.
+/// Run a container command against the active runtime.
+pub(super) fn docker(args: &[&str]) -> Result<String> {
+    runtime_cmd(active_container_runtime(), args)
+}
+
+/// Run a container command with its output attached to the terminal.
 ///
 /// Used for `pull` alone. Capturing that one would leave a first run silent for
 /// minutes behind a "Pulling..." line while several hundred megabytes download,
 /// which is indistinguishable from a hang -- and the first run is exactly when
 /// a user has least reason to assume it is working.
-pub(super) fn docker_streaming(args: &[&str]) -> Result<()> {
-    let status = docker_command()
+pub(super) fn runtime_streaming(rt: ContainerRuntime, args: &[&str]) -> Result<()> {
+    let status = runtime_command(rt)
         .args(args)
         .status()
-        .context("Could not run docker. Is Docker installed and running?")
+        .with_context(|| {
+            format!(
+                "Could not run {}. Is {} installed and running?",
+                rt.binary(),
+                rt.label()
+            )
+        })
         .coded(Code::Precondition)?;
 
     if status.success() {
         Ok(())
     } else {
-        Err(anyhow!("docker {} exited with {}", args[0], status))
+        Err(anyhow!(
+            "{} {} exited with {}",
+            rt.binary(),
+            args[0],
+            status
+        ))
     }
 }
 
-/// What asking docker a question produced.
+/// What asking a container runtime a question produced.
 #[derive(Debug, PartialEq)]
 pub enum Probe {
-    /// Docker answered.
+    /// The container runtime answered.
     Answered(String),
-    /// Docker is not installed, or the daemon refused.
+    /// The runtime is not installed, or the daemon/machine refused.
     Absent,
-    /// Docker accepted the question and did not answer inside the deadline.
+    /// The runtime accepted the question and did not answer inside the deadline.
     Unresponsive,
 }
 
-/// How long to wait on docker before calling it unresponsive.
+/// How long to wait on a container runtime before calling it unresponsive.
 ///
 /// A healthy daemon answers `info` in tens of milliseconds. This is generous
 /// enough to survive a loaded machine and short enough that a wedged daemon
 /// does not hold up the command asking about it.
 pub const PROBE_WAIT: Duration = Duration::from_secs(3);
 
-/// Run a docker command, giving up if it does not finish in time.
-///
-/// `Command::output()` waits forever, which is fine where the docker call *is*
-/// the work: `local up` has nothing useful to do without it. It is not fine for
-/// a diagnosis, where docker is one question of several and a daemon that has
-/// wedged is itself a finding. A wedged daemon is exactly the state a user is
-/// in when they reach for `knaix doctor`, so the command that reports it must
-/// not be the command that hangs on it.
-pub fn docker_probe(args: &[&str], wait: Duration) -> Probe {
-    let child = docker_command()
+/// Run a container runtime command, giving up if it does not finish in time.
+pub fn runtime_probe(rt: ContainerRuntime, args: &[&str], wait: Duration) -> Probe {
+    let child = runtime_command(rt)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn();
 
-    // Failing to spawn means no docker binary at all, which is a real answer.
+    // Failing to spawn means no binary at all, which is a real answer.
     let Ok(mut child) = child else {
         return Probe::Absent;
     };
@@ -216,7 +415,7 @@ pub fn docker_probe(args: &[&str], wait: Duration) -> Probe {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    // Docker ran and said no: installed, daemon not listening.
+                    // Installed, daemon/machine not listening.
                     return Probe::Absent;
                 }
                 let mut out = String::new();
@@ -244,42 +443,100 @@ pub fn docker_probe(args: &[&str], wait: Duration) -> Probe {
     }
 }
 
-/// The docker daemon's version, within the probe deadline.
-///
-/// `docker info` rather than `docker --version`, because the binary being on
-/// PATH says nothing about whether a daemon is there to answer.
-pub fn docker_version(wait: Duration) -> Probe {
-    docker_probe(&["info", "--format", "{{.ServerVersion}}"], wait)
+/// Run a probe against the active container runtime (retained for compatibility).
+pub fn docker_probe(args: &[&str], wait: Duration) -> Probe {
+    runtime_probe(active_container_runtime(), args, wait)
 }
 
-/// The local node's container state, within the probe deadline.
+/// The active container runtime's version, within the probe deadline.
 ///
-/// `summarize` is the unbounded version, which is right for `knaix status`
-/// where the state is the whole answer.
+/// Probes the recorded/configured runtime first; if no runtime is pinned and
+/// Docker is absent, falls back to probing Podman so Podman users show green in
+/// `knaix doctor`.
+pub fn container_runtime_version(wait: Duration) -> (ContainerRuntime, Probe) {
+    if let Some(rt) = load().and_then(|n| n.container_runtime) {
+        let p = runtime_probe(rt, &["info", "--format", rt.info_version_format()], wait);
+        return (rt, p);
+    }
+    if let Ok(Some(rt)) = env_container_runtime() {
+        let p = runtime_probe(rt, &["info", "--format", rt.info_version_format()], wait);
+        return (rt, p);
+    }
+    let docker_p = runtime_probe(
+        ContainerRuntime::Docker,
+        &[
+            "info",
+            "--format",
+            ContainerRuntime::Docker.info_version_format(),
+        ],
+        wait,
+    );
+    match docker_p {
+        Probe::Answered(_) | Probe::Unresponsive => (ContainerRuntime::Docker, docker_p),
+        Probe::Absent => {
+            let podman_p = runtime_probe(
+                ContainerRuntime::Podman,
+                &[
+                    "info",
+                    "--format",
+                    ContainerRuntime::Podman.info_version_format(),
+                ],
+                wait,
+            );
+            match podman_p {
+                Probe::Answered(_) | Probe::Unresponsive => (ContainerRuntime::Podman, podman_p),
+                Probe::Absent => (ContainerRuntime::Docker, Probe::Absent),
+            }
+        }
+    }
+}
+
+/// The container runtime's version, within the probe deadline (test helper).
+#[cfg(test)]
+pub fn docker_version(wait: Duration) -> Probe {
+    container_runtime_version(wait).1
+}
+
+/// The local node's state, within the probe deadline.
+///
+/// Checks native process state directly when the recorded engine is Native;
+/// otherwise probes the active container runtime without hanging indefinitely.
 pub fn summarize_within(wait: Duration) -> LocalSummary {
-    let state = match docker_probe(
+    let node = load();
+    if let Some(n) = &node {
+        if n.engine == LocalEngine::Native {
+            let state = if native::is_native_running(n) {
+                "running".to_string()
+            } else {
+                "stopped".to_string()
+            };
+            return LocalSummary {
+                state,
+                url: Some(n.base_url()),
+            };
+        }
+    }
+    let rt = active_container_runtime();
+    let state = match runtime_probe(
+        rt,
         &["inspect", "--format", "{{.State.Status}}", CONTAINER],
         wait,
     ) {
         Probe::Answered(s) => s,
         Probe::Absent => "none".to_string(),
-        // Not "none": docker never said, and reporting no container would be
-        // an answer this did not get.
+        // Not "none": the runtime never said, and reporting no container would
+        // be an answer this did not get.
         Probe::Unresponsive => "unknown".to_string(),
     };
     LocalSummary {
         state,
-        url: load().map(|n| n.base_url()),
+        url: node.map(|n| n.base_url()),
     }
 }
 
-/// Whether the docker client exists at all, which the daemon does not answer.
-///
-/// `docker --version` is served by the binary itself, so it succeeds on a
-/// machine where the daemon is stopped and fails only when there is nothing
-/// installed to ask.
-pub(super) fn docker_installed() -> bool {
-    docker_command()
+/// Whether the runtime binary exists at all, which the daemon does not answer.
+pub(super) fn runtime_installed(rt: ContainerRuntime) -> bool {
+    runtime_command(rt)
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -287,38 +544,51 @@ pub(super) fn docker_installed() -> bool {
         .is_ok()
 }
 
-pub(super) fn docker_available() -> Result<()> {
+pub(super) fn runtime_available(rt: ContainerRuntime) -> Result<()> {
     // Context rather than a rebuilt error: rebuilding drops the code the
-    // helper attached, and a missing Docker is the precondition case the exit
-    // codes exist for. A daemon that is installed but not running is the same
-    // precondition, so it is tagged here too.
-    //
-    // The two are told apart because the remedies are different, and `knaix
-    // local` is the first command someone with no account runs: telling a
-    // machine that has never had Docker to "start Docker" describes a state it
-    // was never in, and leaves out the one step that would fix it.
-    docker(&["info", "--format", "{{.ServerVersion}}"])
+    // helper attached, and a missing/stopped runtime is the precondition case
+    // the exit codes exist for.
+    runtime_cmd(rt, &["info", "--format", rt.info_version_format()])
         .map(|_| ())
-        .context(if docker_installed() {
-            "Docker is installed but not running. Start Docker and try again."
-        } else {
-            "Docker is not installed, and the local node runs as a container. \
-             Install Docker Desktop (https://docs.docker.com/get-started/get-docker/), \
-             or any drop-in with a docker command such as Colima or Rancher Desktop, then try again."
+        .context(match (rt, runtime_installed(rt)) {
+            (ContainerRuntime::Docker, true) => {
+                "Docker is installed but not running. Start Docker and try again."
+            }
+            (ContainerRuntime::Docker, false) => {
+                "Docker is not installed. Install Docker Desktop \
+                 (https://docs.docker.com/get-started/get-docker/), use '--podman' if Podman \
+                 is installed, or run natively without containers using 'knaix local up'."
+            }
+            (ContainerRuntime::Podman, true) => {
+                "Podman is installed but not running. Start it (for example 'podman machine start') and try again."
+            }
+            (ContainerRuntime::Podman, false) => {
+                "Podman is not installed. Install Podman (https://podman.io/docs/installation), \
+                 use '--docker' if Docker is installed, or run natively without containers using 'knaix local up'."
+            }
         })
         .coded(Code::Precondition)
 }
 
-/// Container state as docker reports it: running, exited, or absent.
+pub(super) fn docker_available() -> Result<()> {
+    runtime_available(active_container_runtime())
+}
+
+/// Container state as the runtime reports it: running, exited, or absent.
+pub fn container_state_with(rt: ContainerRuntime) -> Option<String> {
+    runtime_cmd(rt, &["inspect", "--format", "{{.State.Status}}", CONTAINER]).ok()
+}
+
+/// Container state as the active container runtime reports it.
 pub fn container_state() -> Option<String> {
-    docker(&["inspect", "--format", "{{.State.Status}}", CONTAINER]).ok()
+    container_state_with(active_container_runtime())
 }
 
 /// CPU and memory percentages for the node's container.
 ///
-/// `docker stats` takes a second even with `--no-stream`, because it samples
-/// twice to get a rate, so callers should treat this as the slow reading it is
-/// and not put it on a per-second tick.
+/// `stats` takes a second even with `--no-stream`, because it samples twice to
+/// get a rate, so callers should treat this as the slow reading it is and not
+/// put it on a per-second tick.
 pub fn container_usage() -> Option<(f64, f64)> {
     let out = docker(&[
         "stats",
@@ -331,8 +601,8 @@ pub fn container_usage() -> Option<(f64, f64)> {
     parse_usage(&out)
 }
 
-/// Parse the pair docker prints, which carries percent signs and can report a
-/// dash when a metric is unavailable on the platform.
+/// Parse the pair docker/podman prints, which carries percent signs and can
+/// report a dash when a metric is unavailable on the platform.
 pub(super) fn parse_usage(out: &str) -> Option<(f64, f64)> {
     let line = out.lines().next()?;
     let (cpu, mem) = line.split_once(char::is_whitespace)?;
@@ -342,20 +612,22 @@ pub(super) fn parse_usage(out: &str) -> Option<(f64, f64)> {
 
 /// The node's recent log lines, as data rather than printed.
 pub fn log_lines(lines: usize) -> Result<Vec<String>> {
-    docker_available()?;
-    if container_state().is_none() {
+    if load().is_some_and(|n| n.engine == LocalEngine::Native) {
+        return native::read_native_logs(lines);
+    }
+    let rt = active_container_runtime();
+    runtime_available(rt)?;
+    if container_state_with(rt).is_none() {
         return Err(anyhow!(
             "No local node exists. Start one with 'knaix local up'."
         ));
     }
     let n = lines.to_string();
-    // Docker splits the node's output across both streams, so a pane reading
-    // only stdout would miss exactly the lines someone is watching for.
-    let out =
-        docker(&["logs", "--tail", &n, CONTAINER]).context("Could not read the node's logs")?;
+    let out = runtime_cmd(rt, &["logs", "--tail", &n, CONTAINER])
+        .context("Could not read the node's logs")?;
     Ok(out.lines().map(str::to_string).collect())
 }
 
-pub(super) fn image_present(tag: &str) -> bool {
-    docker(&["image", "inspect", tag]).is_ok()
+pub(super) fn image_present_with(rt: ContainerRuntime, tag: &str) -> bool {
+    runtime_cmd(rt, &["image", "inspect", tag]).is_ok()
 }
