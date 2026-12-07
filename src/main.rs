@@ -116,6 +116,29 @@ enum Commands {
         /// Allow ingesting files that match sensitive-file or secret rules
         #[clap(long)]
         allow_secrets: bool,
+
+        /// Run the local node natively without Docker or Podman (default)
+        #[clap(long, conflicts_with_all = ["container", "docker", "podman"])]
+        native: bool,
+
+        /// Run inside a container; use --container, --container=docker, or --container=podman
+        #[clap(
+            long,
+            value_name = "RUNTIME",
+            num_args = 0..=1,
+            default_missing_value = "auto",
+            require_equals = true,
+            conflicts_with_all = ["native", "docker", "podman"]
+        )]
+        container: Option<String>,
+
+        /// Run inside a Docker container (shorthand for --container=docker)
+        #[clap(long, conflicts_with_all = ["native", "container", "podman"])]
+        docker: bool,
+
+        /// Run inside a Podman container (shorthand for --container=podman)
+        #[clap(long, conflicts_with_all = ["native", "container", "docker"])]
+        podman: bool,
     },
 
     /// Log in to your Kovalent account (opens the browser)
@@ -850,6 +873,25 @@ enum LocalAction {
     /// Pick the model that answers, and start the node if it is not running
     Setup,
 
+    /// Download, verify (SHA-256), and install the native local Node Runtime bundle
+    InstallRuntime {
+        /// Archive URL or local file:// path (defaults to the published release for this platform)
+        #[clap(long, value_name = "URL")]
+        url: Option<String>,
+
+        /// Expected SHA-256 hex digest (defaults to the companion .sha256 checksum file)
+        #[clap(long, value_name = "HEX")]
+        sha256: Option<String>,
+
+        /// Release version tag to download (for example v0.11.0)
+        #[clap(long, value_name = "VERSION")]
+        version: Option<String>,
+
+        /// Reinstall even if a native runtime bundle is already present
+        #[clap(long)]
+        force: bool,
+    },
+
     /// Empty the store and start fresh, keeping your model choice
     Reset {
         /// Skip the confirmation prompt
@@ -1130,7 +1172,21 @@ async fn run() -> Result<()> {
             node_id,
             question,
             allow_secrets,
+            native,
+            container,
+            docker,
+            podman,
         } => {
+            let launch_mode = if native || container.is_some() || docker || podman {
+                Some(local::resolve_launch_mode(
+                    native,
+                    container.as_deref(),
+                    docker,
+                    podman,
+                )?)
+            } else {
+                None
+            };
             start::run(
                 &ctx,
                 start::StartOptions {
@@ -1138,6 +1194,7 @@ async fn run() -> Result<()> {
                     source,
                     question,
                     allow_secrets,
+                    launch_mode,
                 },
             )
             .await?;
@@ -1845,6 +1902,20 @@ async fn run() -> Result<()> {
                 local::up(port, model_url, model, mock, generation_timeout, pull, mode).await?
             }
             LocalAction::Setup => local::setup().await?,
+            LocalAction::InstallRuntime {
+                url,
+                sha256,
+                version,
+                force,
+            } => {
+                local::installer::install_runtime(&local::installer::InstallOptions {
+                    url,
+                    sha256,
+                    version,
+                    force,
+                })
+                .await?;
+            }
             LocalAction::Reset { yes } => local::reset(yes).await?,
             LocalAction::Down { purge } => local::down(purge)?,
             LocalAction::Status => local::status(ctx.output_format == "json").await?,

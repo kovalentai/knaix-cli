@@ -465,6 +465,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(synced, 1);
+
+        // Live non-dry-run prune calls DELETE /api/kb/document for matching document IDs.
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let del_sink = deleted.clone();
+        let app = Router::new()
+            .route(
+                "/api/kb/documents",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "documents": [{
+                            "document_id": "doc-old-1",
+                            "source": "old.md",
+                            "chunks": 1
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/kb/delete",
+                post(move |Json(v): Json<serde_json::Value>| async move {
+                    if let Some(id) = v["document_id"].as_str() {
+                        del_sink.lock().unwrap().push(id.to_string());
+                    }
+                    Json(serde_json::json!({ "deleted": 1 }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let target = Target::Local {
+            base,
+            instance_id: "inst-prune".into(),
+        };
+        let pruned = prune_paths(
+            &test_ctx(),
+            Some(&target),
+            &dir,
+            std::slice::from_ref(&doomed),
+            false,
+        )
+        .await;
+        assert_eq!(pruned, 1);
+        assert_eq!(deleted.lock().unwrap().as_slice(), &["doc-old-1"]);
+        srv.abort();
     }
 
     #[tokio::test]

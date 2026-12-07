@@ -109,6 +109,20 @@ pub async fn run_worker(bind: Option<&str>, rpc_port: Option<u16>, as_json: bool
     let worker = load_worker()?.ok_or_else(|| {
         anyhow!("This machine is not enrolled in a local LAN pool. Run 'knaix pool join <token>' first.")
     })?;
+    run_worker_with(worker, bind, rpc_port, as_json, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+/// Core worker loop with an injectable worker state and stop signal for testing.
+async fn run_worker_with(
+    worker: WorkerState,
+    bind: Option<&str>,
+    rpc_port: Option<u16>,
+    as_json: bool,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     let ip = resolve_worker_bind(bind)?;
     let gw_addr = SocketAddr::new(ip, worker.gateway_port);
     let (gw, _upstream) = build_lan_gateway(&worker, rpc_port)?;
@@ -163,11 +177,12 @@ pub async fn run_worker(bind: Option<&str>, rpc_port: Option<u16>, as_json: bool
         let _ = gw.serve(listener).await;
     });
 
+    tokio::pin!(stop);
     let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
     ticker.tick().await;
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut stop => break,
             _ = ticker.tick() => {
                 let _ = send_worker_heartbeat(
                     &client,
@@ -322,9 +337,31 @@ mod tests {
         // Bad PEM rejected by build_lan_gateway.
         let bad_pem = WorkerState {
             public_pem: "nope".into(),
-            ..worker
+            ..worker.clone()
         };
         assert!(build_lan_gateway(&bad_pem, None).is_err());
+
+        // Exercise live run_worker_with startup, initial heartbeat, and shutdown without touching disk state.
+        let mut persisted_worker = worker;
+        persisted_worker.gateway_port = 0;
+        run_worker_with(
+            persisted_worker.clone(),
+            Some("127.0.0.1"),
+            None,
+            true,
+            tokio::time::sleep(Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
+        run_worker_with(
+            persisted_worker,
+            Some("127.0.0.1"),
+            None,
+            false,
+            tokio::time::sleep(Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
 
         gw_task.abort();
         coord_task.abort();

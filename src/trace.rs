@@ -667,5 +667,67 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Older trace before --since is filtered out, and missing timestamp is filtered out.
+        let older = TelemetryTrace {
+            source_node: "a".into(),
+            target_node: None,
+            action: "old".into(),
+            tier: None,
+            timestamp: Some("2026-12-06T18:00:00Z".into()),
+            replayed: None,
+        };
+        assert!(!matches_filter_with_since(
+            &older,
+            &TraceOptions::default(),
+            Some(now)
+        ));
+        let no_ts = TelemetryTrace {
+            timestamp: None,
+            ..older
+        };
+        assert!(!matches_filter_with_since(
+            &no_ts,
+            &TraceOptions::default(),
+            Some(now)
+        ));
+
+        // Stream auth error fails closed immediately without retrying.
+        let denied_base = serve(Router::new().route(
+            "/api/telemetry/stream",
+            get(|| async { StatusCode::FORBIDDEN }),
+        ))
+        .await;
+        let denied = stream_until_with_policy(
+            &test_ctx(&denied_base, "text"),
+            &TraceOptions {
+                follow: true,
+                ..TraceOptions::default()
+            },
+            std::future::pending(),
+            2,
+            |_| Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code_of(&denied), Code::Denied);
+
+        // Unreachable endpoint on initial connect fails with Code::Unavailable.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let unavail = stream_until_with_policy(
+            &test_ctx(&closed_url, "text"),
+            &TraceOptions {
+                follow: true,
+                ..TraceOptions::default()
+            },
+            std::future::pending(),
+            1,
+            |_| Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code_of(&unavail), Code::Unavailable);
     }
 }

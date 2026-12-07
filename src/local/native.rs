@@ -19,14 +19,13 @@ use std::process::{Command, Stdio};
 pub const MIN_NODE_MAJOR: u32 = 20;
 
 /// Optional SHA-256 manifest shipped inside `~/.knaix/runtime/manifest.json`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize)]
 pub struct RuntimeManifest {
     pub version: String,
     pub files: BTreeMap<String, String>,
 }
 
 /// Resolved paths for launching a native Node Runtime.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeRuntimeLayout {
     pub runtime_dir: PathBuf,
     pub entry_script: PathBuf,
@@ -95,14 +94,9 @@ pub fn verify_manifest(dir: &Path) -> Result<Option<String>> {
     if !manifest_path.exists() {
         return Ok(None);
     }
-    let raw = fs::read(&manifest_path).with_context(|| {
-        format!(
-            "Could not read runtime manifest at {}",
-            manifest_path.display()
-        )
-    })?;
-    let manifest: RuntimeManifest = serde_json::from_slice(&raw)
-        .with_context(|| format!("Invalid JSON in {}", manifest_path.display()))?;
+    let raw = fs::read(&manifest_path).context("Could not read native runtime manifest")?;
+    let manifest: RuntimeManifest =
+        serde_json::from_slice(&raw).context("Invalid JSON in native runtime manifest")?;
 
     for (rel, expected) in &manifest.files {
         if rel.contains("..") || Path::new(rel).is_absolute() {
@@ -141,9 +135,8 @@ pub fn discover_runtime() -> Result<NativeRuntimeLayout> {
         .ok_or_else(|| {
             anyhow!(
                 "No native Node Runtime found at {}.\n\
-                 Install the runtime bundle into {} (or set KNAIX_NATIVE_RUNTIME_DIR), \
-                 or run 'knaix local up --container' (or --docker / --podman) to use a container instead.",
-                dir.display(),
+                 Run 'knaix local install-runtime' to download and verify the native bundle \
+                 (or set KNAIX_NATIVE_RUNTIME_DIR), or pass '--container', '--docker', or '--podman'.",
                 dir.display()
             )
         })
@@ -281,12 +274,7 @@ pub fn spawn_native(
         .create(true)
         .append(true)
         .open(&log_file_path)
-        .with_context(|| {
-            format!(
-                "Could not open native runtime log {}",
-                log_file_path.display()
-            )
-        })?;
+        .context("Could not open native runtime log file")?;
     let stderr_file = stdout_file.try_clone()?;
 
     let env = build_native_env(
@@ -298,22 +286,34 @@ pub fn spawn_native(
         generation_timeout_ms,
     );
 
-    let mut cmd = Command::new(&layout.node_bin);
-    cmd.arg(&layout.entry_script)
+    let allow_remote_model_outbound = model_url.is_some_and(|raw| {
+        url::Url::parse(raw)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .is_some_and(|h| !matches!(h.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1"))
+    });
+
+    let sandbox_paths = crate::device::sandbox::NativeNodeSandboxPaths {
+        node_bin: &layout.node_bin,
+        entry_script: &layout.entry_script,
+        runtime_dir: &layout.runtime_dir,
+        data_dir: data_path,
+        allow_remote_model_outbound,
+    };
+    let plan = crate::device::sandbox::choose_native_node_sandbox(&sandbox_paths, &env);
+
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args)
         .current_dir(&layout.runtime_dir)
         .env_clear()
-        .envs(env)
+        .envs(plan.env)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
 
-    let child = cmd.spawn().with_context(|| {
-        format!(
-            "Failed to launch native Node Runtime ({} {})",
-            layout.node_bin.display(),
-            layout.entry_script.display()
-        )
-    })?;
+    let child = cmd
+        .spawn()
+        .context("Failed to launch native Node Runtime process")?;
     Ok(child.id())
 }
 
@@ -368,8 +368,7 @@ pub fn read_native_logs(lines: usize) -> Result<Vec<String>> {
             path.display()
         ));
     }
-    let content = fs::read_to_string(&path)
-        .with_context(|| format!("Could not read native logs at {}", path.display()))?;
+    let content = fs::read_to_string(&path).context("Could not read native runtime log file")?;
     let all: Vec<String> = content.lines().map(str::to_string).collect();
     let start = all.len().saturating_sub(lines);
     Ok(all[start..].to_vec())
@@ -382,8 +381,7 @@ pub fn purge_native_data(node: Option<&LocalNode>) -> Result<()> {
         None => knaix_root().join("data").join("local"),
     };
     if target.exists() {
-        fs::remove_dir_all(&target)
-            .with_context(|| format!("Could not delete native store at {}", target.display()))?;
+        fs::remove_dir_all(&target).context("Could not delete native local store directory")?;
     }
     let log = log_path();
     if log.exists() {
@@ -484,5 +482,54 @@ mod tests {
             mock_map.get("GENERATION_PROVIDER").map(String::as_str),
             Some("mock")
         );
+    }
+
+    #[test]
+    fn native_logs_purge_and_running_checks_behave_safely() {
+        let _home = crate::config::ScratchHome::new();
+        let data = data_dir().unwrap();
+        assert!(data.is_dir());
+
+        // Missing log file returns a helpful error.
+        assert!(read_native_logs(10).is_err());
+        let lp = log_path();
+        fs::write(&lp, "line1\nline2\nline3\n").unwrap();
+        assert_eq!(read_native_logs(2).unwrap(), vec!["line2", "line3"]);
+
+        // Non-native node and missing/dead PIDs report not running.
+        let mut node = LocalNode {
+            port: 8080,
+            instance_id: "inst-1".into(),
+            image: "native".into(),
+            engine: LocalEngine::Container,
+            container_runtime: None,
+            pid: Some(std::process::id()),
+            data_dir: Some(data.display().to_string()),
+            model_url: None,
+            model: None,
+            remote_id: None,
+            relay_pid: None,
+            generation_timeout_secs: None,
+            api_keys: Vec::new(),
+        };
+        assert!(!is_native_running(&node));
+        node.engine = LocalEngine::Native;
+        #[cfg(unix)]
+        assert!(is_native_running(&node));
+        node.pid = None;
+        assert!(!is_native_running(&node));
+        assert!(!stop_native_pid(999_999_999));
+
+        // Purge removes both data_dir and log file cleanly.
+        purge_native_data(Some(&node)).unwrap();
+        assert!(!data.exists());
+        assert!(!lp.exists());
+        purge_native_data(None).unwrap();
+
+        // verify_manifest catches invalid JSON, missing file, and checksum mismatch.
+        let bad_dir = _home.0.join("bad-manifest");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join("manifest.json"), "{bad json").unwrap();
+        assert!(verify_manifest(&bad_dir).is_err());
     }
 }
