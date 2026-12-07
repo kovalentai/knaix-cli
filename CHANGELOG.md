@@ -2,6 +2,24 @@
 
 All notable changes to the Knaix CLI will be documented in this file.
 
+## [0.10.0] - 2026-12-07
+
+This release removes the Docker requirement for running a local node (native execution is now the default, with first-class `--docker`, `--podman`, and `--container` opt-in), adds account-free LAN compute pooling (`knaix pool` and `knaix bench --pool`), upgrades `knaix start` with an interactive 3-step onboarding flow, and polishes daily-driver workflows (`watch --prune`, `trace --since`, and REPL `/search --full`). Existing scripts and `local.json` state files remain backward compatible.
+
+### Added
+
+- **Docker-free native local runtime by default (`knaix local up`, ADR 0017).** Runs `apps/agent-node` directly on `127.0.0.1` with persistent PGlite data in `~/.knaix/data/local` (`0o700`) and zero container daemon required. Supports explicit `--native` (default), `--docker`, `--podman`, and `--container [docker|podman]` (plus `KNAIX_CONTAINER_RUNTIME`), remembering the chosen engine in `~/.knaix/local.json` across `status`, `logs`, `reset`, `down`, `connect`, `top`, and `doctor`.
+- **Verified native runtime installer (`knaix local install-runtime`).** Downloads (or installs offline from `file://`), verifies SHA-256 checksums and `manifest.json`, rejects tar path-traversal entries before unpacking, and atomically installs into `~/.knaix/runtime`. Automatically fetches when `KNAIX_RUNTIME_URL` is configured.
+- **Account-free LAN compute pooling (`knaix pool` and `knaix bench --pool`, ADR 0016).** Pool Macs and Linux GPU workstations over your private LAN using a local Ed25519 keypair, 10-minute HMAC pairing tokens, and 60-second `KVRPC/1` tickets. Includes `pool init` (`--daemon` / `--serve`), `pair` (`--revoke`), `join`, `worker`, `ls`, `status`, `models`, `ping`, `plan` (`--bridge`), `stop`, `promote`, `leave`, `knaix bench --pool`, and automatic `Local LAN pool (llama-server)` discovery in `knaix local setup`.
+- **Interactive 3-step onboarding in `knaix start`.** Adds arrow-key pickers for runtime selection (`Native`, `Docker`, `Podman`, or `Hosted`), safe folder/file/URL ingestion, and tailored starter questions, plus `--native`, `--docker`, `--podman`, and `--container` passthrough flags.
+- **Daily-driver polish across `watch`, `trace`, `search`, and `repl`.** Added opt-in `knaix watch --prune` and per-cycle secret-skip alerts, `knaix trace --since <TIME>` with bounded exponential-backoff SSE reconnect, `knaix cat` follow-up hints on truncated `knaix search` snippets, and `/search --full <query>` in `knaix repl`.
+
+### Security
+
+- **Native OS sandboxing for `knaix local up`.** Wraps native Node Runtime processes in macOS `sandbox-exec` or Linux `bwrap` (read-only `~/.knaix/runtime`, read-write `~/.knaix/data/local`, cleared allowlisted env, loopback-only network unless a non-loopback model server is configured; opt out in constrained CI via `KNAIX_DISABLE_SANDBOX=1`).
+- **Fail-closed private LAN binding for `knaix pool`.** Both the coordinator and worker gateways refuse public IP addresses and bind only RFC 1918 private LAN, Tailscale CGNAT, or loopback addresses.
+- **Patched `serde_json` dependency (`>= 1.0.157`)** addressing RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
 ## [0.9.0] - 2026-12-05
 
 This release focuses on daily-driver onboarding and ecosystem integration: a guided first-run command (`knaix start`), one-command MCP editor wiring with additive local keys (`knaix mcp install`), URL and multi-target ingestion (`knaix upload`), an OpenAI-compatible API helper (`knaix api`), and a global `--verbose` flag. Nothing is removed or renamed, so existing scripts need no changes before upgrading.
