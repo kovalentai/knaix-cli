@@ -18,6 +18,7 @@ This release removes the Docker requirement for running a local node (native exe
 
 - **Native OS sandboxing for `knaix local up`.** Wraps native Node Runtime processes in macOS `sandbox-exec` or Linux `bwrap` (read-only `~/.knaix/runtime`, read-write `~/.knaix/data/local`, cleared allowlisted env, loopback-only network unless a non-loopback model server is configured; opt out in constrained CI via `KNAIX_DISABLE_SANDBOX=1`).
 - **Fail-closed private LAN binding for `knaix pool`.** Both the coordinator and worker gateways refuse public IP addresses and bind only RFC 1918 private LAN, Tailscale CGNAT, or loopback addresses.
+- **Patched `serde_json` dependency (`>= 1.0.157`)** addressing RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
 ## [0.9.0] - 2026-12-05
 
