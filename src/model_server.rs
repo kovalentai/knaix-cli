@@ -390,6 +390,96 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn probe_check_generation_and_discover_against_loopback_server() {
+        use axum::{
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "data": [
+                            { "id": "llama3:latest" },
+                            { "id": "cloud-pointer:latest" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/tags",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "models": [
+                            { "name": "llama3:latest", "size": 4_500_000_000u64 },
+                            { "name": "cloud-pointer:latest", "size": 300u64 }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    if body["model"].as_str() == Some("cloud-pointer:latest") {
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "error": { "message": "remote model unavailable" } })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "choices": [{ "message": { "content": "ok" } }] })),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let found = probe(&base, "Ollama", Duration::from_secs(2))
+            .await
+            .expect("loopback server should answer");
+        assert_eq!(found.models.len(), 2);
+        assert!(found.models[0].local);
+        assert!(!found.models[1].local);
+
+        assert!(matches!(
+            check_generation(&base, Some("llama3:latest"), Duration::from_secs(2)).await,
+            GenerationCheck::Works
+        ));
+        match check_generation(&base, Some("cloud-pointer:latest"), Duration::from_secs(2)).await {
+            GenerationCheck::Failed(msg) => {
+                assert!(msg.contains("remote model unavailable"), "{msg}")
+            }
+            GenerationCheck::Works => panic!("expected refusal"),
+        }
+        // Closed ephemeral port fails with connection refused immediately on all OSes (including Windows).
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert!(matches!(
+            check_generation(&closed_url, None, Duration::from_secs(5)).await,
+            GenerationCheck::Failed(_)
+        ));
+        assert!(probe(&closed_url, "Dead", Duration::from_secs(5))
+            .await
+            .is_none());
+
+        let discovered = discover(Some(base.clone())).await;
+        assert!(discovered.iter().any(|s| s.url == base));
+
+        srv.abort();
+    }
+
     #[test]
     fn servers_are_named_by_their_port() {
         assert_eq!(label_for("http://localhost:11434"), "Ollama");

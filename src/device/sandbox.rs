@@ -420,6 +420,216 @@ fn which(program: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Paths required to confine the native local Node Runtime (ADR 0017).
+pub struct NativeNodeSandboxPaths<'a> {
+    /// Node.js executable (`~/.knaix/runtime/bin/node` or system `node`).
+    pub node_bin: &'a Path,
+    /// Compiled entry script (`~/.knaix/runtime/dist/server.js`).
+    pub entry_script: &'a Path,
+    /// Read-only runtime bundle directory (`~/.knaix/runtime`).
+    pub runtime_dir: &'a Path,
+    /// Read-write PGlite data directory (`~/.knaix/data/local`).
+    pub data_dir: &'a Path,
+    /// Allow outbound TCP beyond loopback (only when a non-loopback model URL is configured).
+    pub allow_remote_model_outbound: bool,
+}
+
+/// Resolved launch plan for the native local Node Runtime.
+pub struct NativeSandboxPlan {
+    /// `"sandbox-exec"`, `"bwrap"`, or `"direct"`.
+    #[allow(dead_code)]
+    pub mode: &'static str,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Build the macOS SBPL profile for the native local Node Runtime.
+///
+/// Denies all `/Users` and `/Volumes` reads/writes except `runtime_dir` (RO),
+/// `node_bin`'s directory (RO, for nvm/volta/homebrew), and `data_dir` (RW).
+/// Network stays loopback-only unless a non-loopback model server was explicitly
+/// requested.
+pub fn native_node_sandbox_exec_profile(p: &NativeNodeSandboxPaths) -> String {
+    let q = |path: &Path| {
+        path.display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    };
+    let mut extra_ro = String::new();
+    if let Some(parent) = p.node_bin.parent() {
+        if !parent.as_os_str().is_empty() && parent != p.runtime_dir {
+            extra_ro.push_str(&format!("(allow file-read* (subpath \"{}\"))\n", q(parent)));
+        }
+    }
+    let outbound_net = if p.allow_remote_model_outbound {
+        "(allow network-outbound (remote tcp))\n"
+    } else {
+        "(allow network-outbound (remote ip \"localhost:*\"))\n"
+    };
+    format!(
+        r#"(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+{outbound_net}(allow network-outbound (literal "/private/var/run/syslog"))
+(deny file-read* file-write* (subpath "/Users") (subpath "/Volumes"))
+(deny file-write*)
+(allow file-write* (subpath "/private/var/folders") (subpath "/private/tmp") (subpath "/dev"))
+(allow file-read* (subpath "{runtime}"))
+{extra_ro}(allow file-read* file-write* (subpath "{data}"))
+(allow file-read-metadata)
+"#,
+        runtime = q(p.runtime_dir),
+        data = q(p.data_dir),
+    )
+}
+
+/// Build the Linux `bwrap` argument list confining the native Node Runtime:
+/// replaces `$HOME` with an empty tmpfs, binds `runtime_dir` read-only and
+/// `data_dir` read-write, drops all capabilities, and clears ambient env.
+pub fn native_node_bwrap_args(
+    p: &NativeNodeSandboxPaths,
+    env: &[(String, String)],
+    home: &Path,
+) -> Vec<String> {
+    let d = |path: &Path| path.display().to_string();
+    // Deliberately omit `--die-with-parent`: `knaix local up` spawns the native
+    // node detached and exits immediately; `knaix local down` stops it later.
+    let mut args: Vec<String> = [
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev-bind",
+        "/dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    args.extend([
+        "--tmpfs".into(),
+        d(home),
+        "--ro-bind".into(),
+        d(p.runtime_dir),
+        d(p.runtime_dir),
+    ]);
+    if let Some(parent) = p.node_bin.parent() {
+        if parent.starts_with(home) && !parent.starts_with(p.runtime_dir) {
+            args.extend(["--ro-bind".into(), d(parent), d(parent)]);
+        }
+    }
+    args.extend([
+        "--bind".into(),
+        d(p.data_dir),
+        d(p.data_dir),
+        "--clearenv".into(),
+    ]);
+    for (k, v) in env {
+        args.extend(["--setenv".into(), k.clone(), v.clone()]);
+    }
+    args.push("--".into());
+    args.push(d(p.node_bin));
+    args.push(d(p.entry_script));
+    args
+}
+
+/// Choose the strongest available OS sandbox for the native local Node Runtime.
+///
+/// Honors `KNAIX_DISABLE_SANDBOX=1` as an explicit dev/CI escape hatch. When an
+/// OS sandbox wrapper (`sandbox-exec` on macOS, `bwrap` on Linux) is available
+/// and passes a harmless probe, wraps Node.js inside it; otherwise falls back to
+/// direct launch with cleared allowlisted env and `BIND_HOST=127.0.0.1`.
+pub fn choose_native_node_sandbox(
+    p: &NativeNodeSandboxPaths,
+    env: &[(String, String)],
+) -> NativeSandboxPlan {
+    let disabled = std::env::var("KNAIX_DISABLE_SANDBOX")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if disabled {
+        return direct_native_plan(p, env);
+    }
+    let home = home::home_dir().unwrap_or_else(|| PathBuf::from("/home"));
+    choose_native_on(std::env::consts::OS, p, env, &home, &which, &runs)
+}
+
+fn direct_native_plan(p: &NativeNodeSandboxPaths, env: &[(String, String)]) -> NativeSandboxPlan {
+    NativeSandboxPlan {
+        mode: "direct",
+        program: p.node_bin.to_path_buf(),
+        args: vec![p.entry_script.display().to_string()],
+        env: env.to_vec(),
+    }
+}
+
+type ProbeRunner<'a> = &'a dyn Fn(&str, &[String], &[(String, String)]) -> bool;
+
+fn choose_native_on(
+    os: &str,
+    p: &NativeNodeSandboxPaths,
+    env: &[(String, String)],
+    home: &Path,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+    probe_runner: ProbeRunner<'_>,
+) -> NativeSandboxPlan {
+    let truth = if Path::new("/usr/bin/true").exists() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    };
+    match os {
+        "macos" => {
+            let profile = native_node_sandbox_exec_profile(p);
+            let probe_args = vec!["-p".into(), profile.clone(), truth.into()];
+            if probe_runner("/usr/bin/sandbox-exec", &probe_args, &[]) {
+                return NativeSandboxPlan {
+                    mode: "sandbox-exec",
+                    program: PathBuf::from("/usr/bin/sandbox-exec"),
+                    args: vec![
+                        "-p".into(),
+                        profile,
+                        p.node_bin.display().to_string(),
+                        p.entry_script.display().to_string(),
+                    ],
+                    env: env.to_vec(),
+                };
+            }
+            direct_native_plan(p, env)
+        }
+        "linux" => {
+            if let Some(bwrap) = find("bwrap") {
+                let mut probe_args = native_node_bwrap_args(p, env, home);
+                if let Some(sep) = probe_args.iter().position(|a| a == "--") {
+                    probe_args.truncate(sep + 1);
+                    probe_args.push(truth.into());
+                }
+                let bwrap_str = bwrap.display().to_string();
+                if probe_runner(&bwrap_str, &probe_args, &[]) {
+                    return NativeSandboxPlan {
+                        mode: "bwrap",
+                        program: bwrap,
+                        args: native_node_bwrap_args(p, env, home),
+                        env: Vec::new(),
+                    };
+                }
+            }
+            direct_native_plan(p, env)
+        }
+        _ => direct_native_plan(p, env),
+    }
+}
+
 /// Stop a systemd-run unit left from an earlier run, so its socket is free.
 pub fn stop_unit(unit: &str) {
     stop_unit_on(std::env::consts::OS, "systemctl", unit);
@@ -818,5 +1028,124 @@ mod tests {
             args_of(&systemctl),
             ["--user stop knaix-rpc-server.service"]
         );
+    }
+
+    #[test]
+    fn native_node_sandbox_policies_confine_filesystem_and_network() {
+        let p = NativeNodeSandboxPaths {
+            node_bin: Path::new("/Users/alex/.nvm/versions/node/v20/bin/node"),
+            entry_script: Path::new("/Users/alex/.knaix/runtime/dist/server.js"),
+            runtime_dir: Path::new("/Users/alex/.knaix/runtime"),
+            data_dir: Path::new("/Users/alex/.knaix/data/local"),
+            allow_remote_model_outbound: false,
+        };
+        let profile = native_node_sandbox_exec_profile(&p);
+        assert!(profile.contains("(deny network*)"), "{profile}");
+        assert!(
+            profile.contains("(allow network-outbound (remote ip \"localhost:*\"))"),
+            "{profile}"
+        );
+        assert!(!profile.contains("(remote tcp)"), "{profile}");
+        assert!(
+            profile.contains("(deny file-read* file-write* (subpath \"/Users\")"),
+            "{profile}"
+        );
+        assert!(
+            profile.contains("(allow file-read* (subpath \"/Users/alex/.knaix/runtime\"))"),
+            "{profile}"
+        );
+        assert!(
+            profile.contains(
+                "(allow file-read* (subpath \"/Users/alex/.nvm/versions/node/v20/bin\"))"
+            ),
+            "{profile}"
+        );
+        assert!(
+            profile.contains(
+                "(allow file-read* file-write* (subpath \"/Users/alex/.knaix/data/local\"))"
+            ),
+            "{profile}"
+        );
+
+        // When a non-loopback model server is configured, outbound TCP is opened
+        // while inbound remains strictly loopback.
+        let p_remote = NativeNodeSandboxPaths {
+            allow_remote_model_outbound: true,
+            ..p
+        };
+        let remote_profile = native_node_sandbox_exec_profile(&p_remote);
+        assert!(
+            remote_profile.contains("(allow network-outbound (remote tcp))"),
+            "{remote_profile}"
+        );
+        assert!(
+            remote_profile.contains("(allow network-inbound (local ip \"localhost:*\"))"),
+            "{remote_profile}"
+        );
+
+        // Linux bwrap hides $HOME with tmpfs, binds runtime RO and data RW, and clears env.
+        let env = vec![("BIND_HOST".into(), "127.0.0.1".into())];
+        let bwrap = native_node_bwrap_args(&p, &env, Path::new("/Users/alex"));
+        let joined = bwrap.join(" ");
+        assert!(joined.contains("--tmpfs /Users/alex"), "{joined}");
+        assert!(
+            joined.contains("--ro-bind /Users/alex/.knaix/runtime /Users/alex/.knaix/runtime"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--bind /Users/alex/.knaix/data/local /Users/alex/.knaix/data/local"),
+            "{joined}"
+        );
+        assert!(joined.contains("--clearenv"), "{joined}");
+        assert!(joined.contains("--setenv BIND_HOST 127.0.0.1"), "{joined}");
+
+        // Selection chooses sandbox-exec on macOS, bwrap on Linux, and direct fallback when unavailable.
+        let ok_probe = |_: &str, _: &[String], _: &[(String, String)]| true;
+        let fail_probe = |_: &str, _: &[String], _: &[(String, String)]| false;
+        let find_bwrap = |name: &str| (name == "bwrap").then(|| PathBuf::from("/usr/bin/bwrap"));
+        let find_none = |_: &str| None;
+
+        let mac = choose_native_on(
+            "macos",
+            &p,
+            &env,
+            Path::new("/Users/alex"),
+            &find_none,
+            &ok_probe,
+        );
+        assert_eq!(mac.mode, "sandbox-exec");
+        assert_eq!(mac.program, PathBuf::from("/usr/bin/sandbox-exec"));
+
+        let lin = choose_native_on(
+            "linux",
+            &p,
+            &env,
+            Path::new("/Users/alex"),
+            &find_bwrap,
+            &ok_probe,
+        );
+        assert_eq!(lin.mode, "bwrap");
+        assert_eq!(lin.program, PathBuf::from("/usr/bin/bwrap"));
+
+        let fallback = choose_native_on(
+            "linux",
+            &p,
+            &env,
+            Path::new("/Users/alex"),
+            &find_bwrap,
+            &fail_probe,
+        );
+        assert_eq!(fallback.mode, "direct");
+        assert_eq!(fallback.program, p.node_bin);
+
+        let win = choose_native_on(
+            "windows",
+            &p,
+            &env,
+            Path::new("C:\\Users\\alex"),
+            &find_none,
+            &ok_probe,
+        );
+        assert_eq!(win.mode, "direct");
     }
 }

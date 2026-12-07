@@ -5,13 +5,17 @@
 //! Never ships fake sample documents; instead, makes feeding in a real file,
 //! folder, or URL effortless (including Finder/terminal drag-and-drop paths).
 
+use crate::ask::{Ask, Terminal};
 use crate::exit::{Code, WithCode};
+use crate::local::{ContainerChoice, ContainerRuntime, LaunchMode};
 use crate::nodes::{
     self, AnswerOptions, Echo, KnaixContext, Retrieval, Target, UploadOptions, Verbosity,
 };
 use anyhow::{anyhow, Context, Result};
 use colored::*;
-use std::io::{self, IsTerminal, Write};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 
 /// Options for `knaix start`.
@@ -20,6 +24,17 @@ pub struct StartOptions {
     pub source: Option<String>,
     pub question: Option<String>,
     pub allow_secrets: bool,
+    /// Optional explicit runtime override (`--native`, `--docker`, `--podman`, `--container`).
+    pub launch_mode: Option<LaunchMode>,
+}
+
+/// Interactive choice in Step 1 of guided onboarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardingRuntime {
+    Native,
+    Docker,
+    Podman,
+    Hosted,
 }
 
 /// Run the guided first-run workflow.
@@ -28,11 +43,15 @@ pub async fn run(ctx: &KnaixContext, opts: StartOptions) -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal() && ctx.output_format != "json";
 
     ctx.debug(&format!(
-        "knaix start (interactive={interactive}, node_arg={:?}, source={:?})",
-        opts.node_id, opts.source
+        "knaix start (interactive={interactive}, node_arg={:?}, source={:?}, launch_mode={:?})",
+        opts.node_id, opts.source, opts.launch_mode
     ));
 
-    let target = ensure_ready_target(ctx, opts.node_id, interactive).await?;
+    if interactive && !ctx.quiet {
+        print_onboarding_banner();
+    }
+
+    let target = ensure_ready_target(ctx, opts.node_id, opts.launch_mode, interactive).await?;
     run_with_target(
         ctx,
         &target,
@@ -44,11 +63,61 @@ pub async fn run(ctx: &KnaixContext, opts: StartOptions) -> Result<()> {
     .await
 }
 
+fn print_onboarding_banner() {
+    println!();
+    println!(
+        "  {}  {}",
+        "knaix".bold().cyan(),
+        "Private AI on your machine, in 3 quick steps.".bold()
+    );
+    println!(
+        "  {}  ->  {}  ->  {}",
+        "[1/3] Runtime".cyan(),
+        "[2/3] Your docs".dimmed(),
+        "[3/3] First answer".dimmed()
+    );
+    println!();
+}
+
+/// Prompt the user with a friendly arrow-key menu to choose how to run their node.
+pub fn choose_onboarding_runtime(ask: &dyn Ask) -> Option<OnboardingRuntime> {
+    let items = vec![
+        "Native on this machine (recommended, no Docker or Podman needed)".to_string(),
+        "Docker container (isolated OCI runtime)".to_string(),
+        "Podman container (rootless OCI runtime)".to_string(),
+        "Hosted Kovalent Cloud node (sign in with your account)".to_string(),
+    ];
+    match ask.pick(
+        "Step 1/3: How would you like to run your node?",
+        &items,
+        0,
+        false,
+    ) {
+        Some(0) => Some(OnboardingRuntime::Native),
+        Some(1) => Some(OnboardingRuntime::Docker),
+        Some(2) => Some(OnboardingRuntime::Podman),
+        Some(3) => Some(OnboardingRuntime::Hosted),
+        _ => None,
+    }
+}
+
 /// Ensure a healthy node is ready to ingest and answer.
 async fn ensure_ready_target(
     ctx: &KnaixContext,
     node_id: Option<String>,
+    launch_mode: Option<LaunchMode>,
     interactive: bool,
+) -> Result<Target> {
+    let term = Terminal;
+    ensure_ready_target_with(ctx, node_id, launch_mode, interactive, &term).await
+}
+
+async fn ensure_ready_target_with(
+    ctx: &KnaixContext,
+    node_id: Option<String>,
+    launch_mode: Option<LaunchMode>,
+    interactive: bool,
+    ask: &dyn Ask,
 ) -> Result<Target> {
     if let Some(id) = node_id {
         if let Some(target) = nodes::resolve_target(ctx, Some(id)).await? {
@@ -56,39 +125,98 @@ async fn ensure_ready_target(
         }
     }
 
-    // Prefer an already-running local node so no account is needed.
-    if let Some(local_node) = crate::local::load() {
-        let base = local_node.base_url();
-        ctx.debug(&format!(
-            "checking local node {} (instance {})",
-            base, local_node.instance_id
-        ));
-        if is_local_healthy(ctx, &base).await {
-            return Ok(Target::Local {
-                base,
-                instance_id: local_node.instance_id,
-            });
+    // Prefer an already-running local node so no account is needed (unless the
+    // caller explicitly requested a specific runtime flag).
+    if launch_mode.is_none() {
+        if let Some(local_node) = crate::local::load() {
+            let base = local_node.base_url();
+            ctx.debug(&format!(
+                "checking local node {} (instance {})",
+                base, local_node.instance_id
+            ));
+            if is_local_healthy(ctx, &base).await {
+                return Ok(Target::Local {
+                    base,
+                    instance_id: local_node.instance_id,
+                });
+            }
         }
     }
 
     // If the user already has a default hosted node configured, use it.
-    if ctx.config.default_node_id.is_some() && ctx.config.token.is_some() {
+    if launch_mode.is_none() && ctx.config.default_node_id.is_some() && ctx.config.token.is_some() {
         if let Ok(Some(target)) = nodes::resolve_target(ctx, None).await {
             ctx.debug(&format!("using configured default node {}", target.label()));
             return Ok(target);
         }
     }
 
+    if let Some(mode) = launch_mode {
+        crate::local::up(None, None, None, false, None, false, mode).await?;
+        let local_node = crate::local::load().ok_or_else(|| {
+            anyhow!(
+                "Local node did not save state after starting. Run 'knaix doctor' to check why."
+            )
+        })?;
+        return Ok(Target::Local {
+            base: local_node.base_url(),
+            instance_id: local_node.instance_id,
+        });
+    }
+
     if !interactive {
         return Err(anyhow!(
-            "No running node found. Run 'knaix local setup' for a local node (no account needed), \
+            "No running node found. Run 'knaix local up' (or pass --docker / --podman) for a local node, \
              or 'knaix login' and 'knaix up' for a hosted node."
         ))
         .coded(Code::Precondition);
     }
 
-    println!("{}", "Setting up your private local node...".bold());
-    crate::local::setup().await?;
+    match choose_onboarding_runtime(ask) {
+        Some(OnboardingRuntime::Native) => {
+            crate::local::up(None, None, None, false, None, false, LaunchMode::Native).await?;
+        }
+        Some(OnboardingRuntime::Docker) => {
+            crate::local::up(
+                None,
+                None,
+                None,
+                false,
+                None,
+                false,
+                LaunchMode::Container(ContainerChoice::Runtime(ContainerRuntime::Docker)),
+            )
+            .await?;
+        }
+        Some(OnboardingRuntime::Podman) => {
+            crate::local::up(
+                None,
+                None,
+                None,
+                false,
+                None,
+                false,
+                LaunchMode::Container(ContainerChoice::Runtime(ContainerRuntime::Podman)),
+            )
+            .await?;
+        }
+        Some(OnboardingRuntime::Hosted) => {
+            if ctx.config.token.is_none() {
+                crate::login::login().await?;
+            }
+            let refreshed = KnaixContext::new(ctx.output_format.clone());
+            if let Some(target) = nodes::resolve_target(&refreshed, None).await? {
+                return Ok(target);
+            }
+            return Err(anyhow!(
+                "No hosted node found on your account yet. Run 'knaix up' to provision one."
+            ))
+            .coded(Code::Precondition);
+        }
+        None => {
+            return Err(anyhow!("Setup cancelled.")).coded(Code::Usage);
+        }
+    }
 
     let local_node = crate::local::load().ok_or_else(|| {
         anyhow!("Local setup finished without starting a node. Run 'knaix doctor' to check why.")
@@ -132,7 +260,13 @@ async fn run_with_target(
     // Step 1: Decide what real document, folder, or URL to ingest.
     let source = match source_arg {
         Some(raw) => Some(clean_dropped_path(&raw)),
-        None if interactive => prompt_for_source(ctx, allow_secrets)?,
+        None if interactive => {
+            let cwd =
+                std::env::current_dir().context("Could not determine the current directory")?;
+            let cwd_count = detect_cwd_candidates(ctx, &cwd, allow_secrets);
+            let term = Terminal;
+            choose_onboarding_source(&term, &cwd, cwd_count)?
+        }
         None => None,
     };
 
@@ -152,7 +286,10 @@ async fn run_with_target(
     let suggested = suggest_starter_question(ingested_label.as_deref().unwrap_or(""));
     let question = match question_arg {
         Some(q) if !q.trim().is_empty() => q,
-        _ if interactive => prompt_for_question(&suggested)?,
+        _ if interactive => {
+            let term = Terminal;
+            choose_onboarding_question(&term, ingested_label.as_deref().unwrap_or(""))?
+        }
         _ => suggested.clone(),
     };
 
@@ -210,6 +347,14 @@ async fn run_with_target(
     println!(
         "  {}  stay in a conversation with your documents",
         crate::brand::cmd("repl")
+    );
+    println!(
+        "  {}  sub-second semantic search without waiting for generation",
+        crate::brand::cmd("search \"<query>\"")
+    );
+    println!(
+        "  {}  auto-sync a folder as you edit files",
+        crate::brand::cmd("watch .")
     );
     println!(
         "  {}  connect Cursor, Claude Code, or VS Code in one step",
@@ -303,13 +448,95 @@ fn detect_cwd_candidates(ctx: &KnaixContext, cwd: &Path, allow_secrets: bool) ->
         .unwrap_or(0)
 }
 
-fn prompt_for_source(ctx: &KnaixContext, allow_secrets: bool) -> Result<Option<String>> {
-    let cwd = std::env::current_dir().context("Could not determine the current directory")?;
-    let stdin = io::stdin();
-    let mut handle = stdin.lock();
-    prompt_for_source_from(ctx, &cwd, allow_secrets, &mut handle)
+/// Interactive arrow-key source picker for Step 2/3 of `knaix start`.
+pub fn choose_onboarding_source(
+    ask: &dyn Ask,
+    cwd: &Path,
+    cwd_count: usize,
+) -> Result<Option<String>> {
+    let mut items = Vec::new();
+    let has_cwd = cwd_count > 0;
+    if has_cwd {
+        let folder = cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("this folder");
+        items.push(format!(
+            "Read {} safe document{} in ./{} (respects .gitignore & secret guard)",
+            cwd_count,
+            if cwd_count == 1 { "" } else { "s" },
+            folder
+        ));
+    }
+    items.push("Enter or drag-and-drop a file or folder path".to_string());
+    items.push("Ingest a web page URL (https://...)".to_string());
+    items.push("Skip ingest and ask what is already in this node".to_string());
+
+    let picked = ask.pick(
+        "Step 2/3: What should your node read first?",
+        &items,
+        0,
+        false,
+    );
+    let idx = match picked {
+        Some(i) => i,
+        None => return Ok(None),
+    };
+
+    let offset = usize::from(has_cwd);
+    if has_cwd && idx == 0 {
+        return Ok(Some(cwd.display().to_string()));
+    }
+    if idx == offset {
+        let raw = ask.text("Drop a file or folder path here", true)?;
+        let cleaned = clean_dropped_path(&raw);
+        return Ok((!cleaned.is_empty()).then_some(cleaned));
+    }
+    if idx == offset + 1 {
+        let raw = ask.text("Paste a web page URL (https://...)", true)?;
+        let cleaned = clean_dropped_path(&raw);
+        return Ok((!cleaned.is_empty()).then_some(cleaned));
+    }
+    Ok(None)
 }
 
+/// Interactive arrow-key starter question picker for Step 3/3 of `knaix start`.
+pub fn choose_onboarding_question(ask: &dyn Ask, source_label: &str) -> Result<String> {
+    let suggestions = suggest_starter_questions(source_label);
+    let mut items = suggestions.clone();
+    items.push("Type my own question...".to_string());
+
+    match ask.pick(
+        "Step 3/3: Pick a starter question or type your own",
+        &items,
+        0,
+        false,
+    ) {
+        Some(i) if i < suggestions.len() => Ok(suggestions[i].clone()),
+        Some(_) => {
+            let typed = ask.text("Your question", true)?;
+            let trimmed = typed.trim();
+            if trimmed.is_empty() {
+                Ok(suggestions[0].clone())
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+        None => Ok(suggestions[0].clone()),
+    }
+}
+
+/// Build three tailored starter questions for the interactive onboarding menu.
+pub fn suggest_starter_questions(source_label: &str) -> Vec<String> {
+    let primary = suggest_starter_question(source_label);
+    vec![
+        primary,
+        "Summarize the key takeaways in 3 concise bullet points.".to_string(),
+        "What open questions, risks, or action items are mentioned?".to_string(),
+    ]
+}
+
+#[cfg(test)]
 fn prompt_for_source_from(
     ctx: &KnaixContext,
     cwd: &Path,
@@ -347,12 +574,7 @@ fn prompt_for_source_from(
     Ok(Some(clean_dropped_path(trimmed)))
 }
 
-fn prompt_for_question(suggested: &str) -> Result<String> {
-    let stdin = io::stdin();
-    let mut handle = stdin.lock();
-    prompt_for_question_from(suggested, &mut handle)
-}
-
+#[cfg(test)]
 fn prompt_for_question_from(suggested: &str, reader: &mut dyn io::BufRead) -> Result<String> {
     println!();
     print!("  Ask a question [{}]: ", suggested.dimmed());
@@ -623,7 +845,7 @@ mod tests {
         );
 
         // ensure_ready_target fails cleanly with Precondition when non-interactive and no node is up.
-        let err = ensure_ready_target(&verbose_ctx, None, false)
+        let err = ensure_ready_target(&verbose_ctx, None, None, false)
             .await
             .unwrap_err();
         assert_eq!(crate::exit::code_of(&err), Code::Precondition);
@@ -655,9 +877,214 @@ mod tests {
                 .as_bytes(),
         )
         .unwrap();
-        let ready = ensure_ready_target(&verbose_ctx, None, false)
+        let ready = ensure_ready_target(&verbose_ctx, None, None, false)
             .await
             .unwrap();
         assert!(ready.is_local());
+    }
+
+    #[tokio::test]
+    async fn interactive_onboarding_pickers_handle_runtime_source_and_questions() {
+        let _home = crate::config::ScratchHome::new();
+        let verbose_ctx = KnaixContext::new("text".to_string());
+        struct MockAsk {
+            choice: Option<usize>,
+            reply: String,
+        }
+        impl Ask for MockAsk {
+            fn pick(
+                &self,
+                _prompt: &str,
+                _items: &[String],
+                _default: usize,
+                _fuzzy: bool,
+            ) -> Option<usize> {
+                self.choice
+            }
+            fn confirm(&self, _prompt: &str, default: bool) -> bool {
+                default
+            }
+            fn text(&self, _prompt: &str, _allow_empty: bool) -> Result<String> {
+                Ok(self.reply.clone())
+            }
+        }
+
+        assert_eq!(
+            choose_onboarding_runtime(&MockAsk {
+                choice: Some(0),
+                reply: String::new(),
+            }),
+            Some(OnboardingRuntime::Native)
+        );
+        assert_eq!(
+            choose_onboarding_runtime(&MockAsk {
+                choice: Some(1),
+                reply: String::new(),
+            }),
+            Some(OnboardingRuntime::Docker)
+        );
+        assert_eq!(
+            choose_onboarding_runtime(&MockAsk {
+                choice: Some(2),
+                reply: String::new(),
+            }),
+            Some(OnboardingRuntime::Podman)
+        );
+        assert_eq!(
+            choose_onboarding_runtime(&MockAsk {
+                choice: Some(3),
+                reply: String::new(),
+            }),
+            Some(OnboardingRuntime::Hosted)
+        );
+        assert_eq!(
+            choose_onboarding_runtime(&MockAsk {
+                choice: None,
+                reply: String::new(),
+            }),
+            None
+        );
+
+        let cwd = Path::new("/tmp/project-docs");
+        assert_eq!(
+            choose_onboarding_source(
+                &MockAsk {
+                    choice: Some(0),
+                    reply: String::new(),
+                },
+                cwd,
+                3
+            )
+            .unwrap()
+            .as_deref(),
+            Some("/tmp/project-docs")
+        );
+        assert_eq!(
+            choose_onboarding_source(
+                &MockAsk {
+                    choice: Some(1),
+                    reply: "'/tmp/My Guide.pdf'".to_string(),
+                },
+                cwd,
+                3
+            )
+            .unwrap()
+            .as_deref(),
+            Some("/tmp/My Guide.pdf")
+        );
+        assert_eq!(
+            choose_onboarding_source(
+                &MockAsk {
+                    choice: Some(2),
+                    reply: "https://docs.kovalentai.com".to_string(),
+                },
+                cwd,
+                3
+            )
+            .unwrap()
+            .as_deref(),
+            Some("https://docs.kovalentai.com")
+        );
+        assert_eq!(
+            choose_onboarding_source(
+                &MockAsk {
+                    choice: Some(3),
+                    reply: String::new(),
+                },
+                cwd,
+                3
+            )
+            .unwrap(),
+            None
+        );
+
+        let qs = suggest_starter_questions("architecture.md");
+        assert_eq!(qs.len(), 3);
+        assert_eq!(
+            choose_onboarding_question(
+                &MockAsk {
+                    choice: Some(1),
+                    reply: String::new(),
+                },
+                "architecture.md"
+            )
+            .unwrap(),
+            qs[1]
+        );
+        // Call banner and explicit launch_mode / cancel / runtime picker paths for full coverage.
+        print_onboarding_banner();
+        let err_missing_native =
+            ensure_ready_target(&verbose_ctx, None, Some(LaunchMode::Native), false)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            crate::exit::code_of(&err_missing_native),
+            Code::Precondition
+        );
+
+        let err_cancelled = ensure_ready_target_with(
+            &verbose_ctx,
+            None,
+            None,
+            true,
+            &MockAsk {
+                choice: None,
+                reply: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(crate::exit::code_of(&err_cancelled), Code::Usage);
+
+        for choice_idx in [0usize, 1, 2] {
+            let err = ensure_ready_target_with(
+                &verbose_ctx,
+                None,
+                None,
+                true,
+                &MockAsk {
+                    choice: Some(choice_idx),
+                    reply: String::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(crate::exit::code_of(&err), Code::Precondition);
+        }
+
+        assert_eq!(
+            choose_onboarding_source(
+                &MockAsk {
+                    choice: None,
+                    reply: String::new(),
+                },
+                cwd,
+                0
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            choose_onboarding_question(
+                &MockAsk {
+                    choice: Some(3),
+                    reply: "   ".to_string(),
+                },
+                "architecture.md"
+            )
+            .unwrap(),
+            qs[0]
+        );
+        assert_eq!(
+            choose_onboarding_question(
+                &MockAsk {
+                    choice: None,
+                    reply: String::new(),
+                },
+                "architecture.md"
+            )
+            .unwrap(),
+            qs[0]
+        );
     }
 }

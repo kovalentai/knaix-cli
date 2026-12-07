@@ -20,6 +20,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod docker;
+pub mod installer;
 pub mod native;
 mod relay;
 mod setup;
@@ -968,7 +969,22 @@ async fn up_native(
         return Ok(());
     }
 
-    let layout = native::discover_runtime()?;
+    let layout = match native::discover_runtime() {
+        Ok(l) => l,
+        Err(err) => {
+            // Auto-download when KNAIX_RUNTIME_URL is explicitly configured;
+            // otherwise surface the clear install-runtime / container hint.
+            if std::env::var("KNAIX_RUNTIME_URL")
+                .ok()
+                .is_some_and(|u| !u.trim().is_empty())
+            {
+                installer::install_runtime(&installer::InstallOptions::default()).await?;
+                native::discover_runtime()?
+            } else {
+                return Err(err);
+            }
+        }
+    };
     let data_path = native::data_dir()?;
     let launch = resolve_launch(
         saved.as_ref(),
