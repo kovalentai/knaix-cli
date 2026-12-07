@@ -788,9 +788,17 @@ enum LocalAction {
         #[clap(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
         generation_timeout: Option<u64>,
 
-        /// Re-pull the image even if it is already present
+        /// Re-pull the image even if it is already present (container engine only)
         #[clap(long)]
         pull: bool,
+
+        /// Run the local node natively without Docker (default)
+        #[clap(long, conflicts_with = "container")]
+        native: bool,
+
+        /// Run the local node inside a Docker/Podman container instead of natively
+        #[clap(long, alias = "docker", conflicts_with = "native")]
+        container: bool,
     },
 
     /// Pick the model that answers, and start the node if it is not running
@@ -1777,7 +1785,20 @@ async fn run() -> Result<()> {
                 mock,
                 generation_timeout,
                 pull,
-            } => local::up(port, model_url, model, mock, generation_timeout, pull).await?,
+                native,
+                container,
+            } => {
+                local::up(
+                    port,
+                    model_url,
+                    model,
+                    mock,
+                    generation_timeout,
+                    pull,
+                    local::resolve_engine(native, container),
+                )
+                .await?
+            }
             LocalAction::Setup => local::setup().await?,
             LocalAction::Reset { yes } => local::reset(yes).await?,
             LocalAction::Down { purge } => local::down(purge)?,

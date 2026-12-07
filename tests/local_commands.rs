@@ -271,7 +271,15 @@ fn set_default_node(home: &Path, id: &str) {
 }
 
 fn local(home: &Path, args: &[&str]) -> Run {
-    run(knaix(home).arg("local").args(args))
+    // This suite exercises the container engine (`--container` / `--docker`).
+    let mut cmd = knaix(home);
+    cmd.arg("local");
+    if args.first() == Some(&"up") {
+        cmd.arg("up").arg("--container").args(&args[1..]);
+    } else {
+        cmd.args(args);
+    }
+    run(&mut cmd)
 }
 
 #[test]
@@ -284,6 +292,7 @@ fn without_docker_the_node_cannot_start_and_says_what_to_do() {
 
     let docker = docker(&home);
     docker.set("daemon-down", "");
+    record(&home, 8080, json!({}));
     for args in [&["up"][..], &["down"], &["logs"], &["reset", "--yes"]] {
         let r = local(&home, args);
         assert_eq!(r.code, 7, "{args:?}: {}", r.err);
@@ -535,7 +544,15 @@ fn a_failed_pull_falls_back_to_the_image_here_or_stops() {
     docker.set("present", "");
     let up = run(knaix(&home)
         .env("KNAIX_LOCAL_IMAGE", "knaix-node:dev")
-        .args(["local", "up", "--pull", "--mock", "--port", &port]));
+        .args([
+            "local",
+            "up",
+            "--container",
+            "--pull",
+            "--mock",
+            "--port",
+            &port,
+        ]));
     assert_eq!(up.code, 0, "{}{}", up.out, up.err);
     assert!(up.out.contains("Fetching knaix-node:dev"), "{}", up.out);
     assert!(
@@ -872,7 +889,7 @@ fn status_says_whether_the_node_runs_answers_and_with_what() {
     let empty: Value = serde_json::from_str(&status("json").out).unwrap();
     assert_eq!(
         empty,
-        json!({"running": false, "healthy": false, "state": null, "url": null,
+        json!({"running": false, "healthy": false, "state": null, "engine": null, "pid": null, "url": null,
                "modelUrl": null, "model": null, "instanceId": null, "image": null})
     );
 
@@ -885,7 +902,7 @@ fn status_says_whether_the_node_runs_answers_and_with_what() {
     let full: Value = serde_json::from_str(&status("json").out).unwrap();
     assert_eq!(
         full,
-        json!({"running": true, "healthy": true, "state": "running",
+        json!({"running": true, "healthy": true, "state": "running", "engine": "container", "pid": null,
                "url": format!("http://127.0.0.1:{}", node.port),
                "modelUrl": "http://localhost:11434", "model": "llama3",
                "instanceId": INSTANCE, "image": IMAGE})

@@ -287,6 +287,9 @@ pub(super) fn remember_choice(
         port: DEFAULT_PORT,
         instance_id: new_instance_id(),
         image: image(),
+        engine: LocalEngine::Native,
+        pid: None,
+        data_dir: None,
         model_url: None,
         model: None,
         remote_id: None,
@@ -338,6 +341,7 @@ pub(super) async fn offer_start_or_restart(ask: &dyn Ask, node: &LocalNode) -> R
         // Left to memory: setup chooses a model, not how long to wait for it.
         None,
         false,
+        node.engine,
     )
     .await?;
 
