@@ -1,0 +1,1208 @@
+//! Account-free LAN compute pooling (`knaix pool`, ADR 0016).
+//!
+//! Lets users pool multiple Macs, laptops, and Linux GPU workstations on their
+//! own private LAN with zero cloud account, backed by the same sandboxed
+//! loopback `rpc-server` and Ed25519-ticketed `KVRPC/1` gateway from ADR 0013.
+
+pub mod coordinator;
+pub mod crypto;
+pub mod forward;
+pub mod net;
+pub mod planner;
+pub mod state;
+
+use crate::device::hardware::{self, Backend};
+use crate::device::llama;
+use crate::nodes::KnaixContext;
+use crate::pool::coordinator::{build_router, EnrollResponse, SharedCoordinator};
+use crate::pool::crypto::{
+    hmac_sign, random_token, CoordinatorKey, PairingToken, TicketInput, DEFAULT_PAIRING_TTL_SECS,
+    DEFAULT_TICKET_TTL_SECS,
+};
+use crate::pool::forward::{ping_worker, spawn_forwarder, ForwardTarget};
+use crate::pool::net::{detect_lan_ip, is_allowed_lan_ip, parse_lan_endpoint};
+use crate::pool::planner::{
+    is_online, plan_pool, recommend_models, ModelSpec, GIB, WIFI_WARN_RTT_MS,
+};
+use crate::pool::state::{
+    load_coordinator, load_coordinator_key, load_worker, now_unix, remove_coordinator,
+    remove_worker, save_coordinator, save_coordinator_key, save_worker, CoordinatorState,
+    PairingWindow, WorkerState,
+};
+use anyhow::{anyhow, Context, Result};
+use clap::Subcommand;
+use colored::*;
+use comfy_table::{presets::UTF8_FULL_CONDENSED, Table};
+use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+pub const DEFAULT_COORDINATOR_PORT: u16 = 50055;
+pub const DEFAULT_WORKER_GATEWAY_PORT: u16 = 50052;
+
+#[derive(Subcommand, Debug)]
+pub enum PoolAction {
+    /// Initialize a local LAN compute pool coordinator on this machine
+    Init {
+        /// Human-friendly name for this pool
+        #[clap(long, default_value = "local-pool")]
+        name: String,
+
+        /// Private LAN IP to bind the coordinator listener on (auto-detected when omitted)
+        #[clap(long)]
+        bind: Option<String>,
+
+        /// Coordinator enrollment and heartbeat port
+        #[clap(long, default_value_t = DEFAULT_COORDINATOR_PORT)]
+        port: u16,
+
+        /// Pairing token lifetime in seconds
+        #[clap(long, default_value_t = DEFAULT_PAIRING_TTL_SECS)]
+        ttl: i64,
+
+        /// Stay in the foreground serving LAN enrollment and heartbeats
+        #[clap(long)]
+        serve: bool,
+    },
+
+    /// Mint a fresh pairing token for joining LAN machines, or revoke the active one
+    Pair {
+        /// Pairing token lifetime in seconds
+        #[clap(long, default_value_t = DEFAULT_PAIRING_TTL_SECS)]
+        ttl: i64,
+
+        /// Close the active pairing window so no new workers can enroll
+        #[clap(long)]
+        revoke: bool,
+    },
+
+    /// Join an existing local LAN pool using a coordinator pairing token
+    Join {
+        /// Pairing token printed by 'knaix pool init' or 'knaix pool pair'
+        token: String,
+
+        /// Friendly name for this worker machine
+        #[clap(long)]
+        name: Option<String>,
+
+        /// Port for this machine's KVRPC/1 gateway
+        #[clap(long, default_value_t = DEFAULT_WORKER_GATEWAY_PORT)]
+        port: u16,
+
+        /// Optional cap on accelerator memory offered (e.g. '24GiB')
+        #[clap(long)]
+        max_memory: Option<String>,
+    },
+
+    /// List machines enrolled in this local LAN pool
+    #[clap(alias = "list")]
+    Ls,
+
+    /// Show coordinator and worker status, key fingerprint, and combined memory
+    Status,
+
+    /// Recommend open-weight models that fit across the pool's combined memory
+    Models,
+
+    /// Measure KVRPC/1 round-trip latency to every enrolled worker and record RTTs
+    Ping,
+
+    /// Compute a placement plan and --tensor-split for a model across enrolled workers
+    Plan {
+        /// Model name or catalog id
+        #[clap(long, default_value = "llama-3.3-70b-q4")]
+        model: String,
+
+        /// Model weight size in GiB (e.g. 42.5)
+        #[clap(long, default_value_t = 42.5)]
+        weights_gib: f64,
+
+        /// Context window in tokens
+        #[clap(long, default_value_t = 8192)]
+        context: u64,
+
+        /// Open live loopback KVRPC/1 forwarders for each chosen worker (Ctrl+C to stop)
+        #[clap(long)]
+        bridge: bool,
+    },
+
+    /// Print the steps to graduate this local LAN pool to a Kovalent Tailscale pool
+    Promote,
+
+    /// Leave the local LAN pool (or remove coordinator state with --coordinator)
+    Leave {
+        /// Remove the local coordinator state instead of worker enrollment
+        #[clap(long)]
+        coordinator: bool,
+    },
+}
+
+pub async fn dispatch(ctx: &KnaixContext, action: PoolAction) -> Result<()> {
+    let as_json = ctx.output_format == "json";
+    match action {
+        PoolAction::Init {
+            name,
+            bind,
+            port,
+            ttl,
+            serve,
+        } => cmd_init(&name, bind.as_deref(), port, ttl, serve, as_json).await,
+        PoolAction::Pair { ttl, revoke } => cmd_pair(ttl, revoke, as_json),
+        PoolAction::Join {
+            token,
+            name,
+            port,
+            max_memory,
+        } => {
+            cmd_join(
+                &token,
+                name.as_deref(),
+                port,
+                max_memory.as_deref(),
+                as_json,
+            )
+            .await
+        }
+        PoolAction::Ls => cmd_ls(as_json),
+        PoolAction::Status => cmd_status(as_json),
+        PoolAction::Models => cmd_models(as_json),
+        PoolAction::Ping => cmd_ping(as_json).await,
+        PoolAction::Plan {
+            model,
+            weights_gib,
+            context,
+            bridge,
+        } => cmd_plan(&model, weights_gib, context, bridge, as_json).await,
+        PoolAction::Promote => cmd_promote(ctx, as_json),
+        PoolAction::Leave { coordinator } => cmd_leave(coordinator, as_json).await,
+    }
+}
+
+fn resolve_bind_ip(bind: Option<&str>) -> Result<IpAddr> {
+    match bind {
+        Some(raw) => {
+            let ip: IpAddr = raw
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Bind address '{}' must be an IPv4 or IPv6 address", raw))?;
+            if !is_allowed_lan_ip(ip) {
+                return Err(anyhow!(
+                    "Bind address '{}' is outside private LAN / Tailscale / loopback ranges and was refused",
+                    ip
+                ));
+            }
+            Ok(ip)
+        }
+        None => Ok(detect_lan_ip()),
+    }
+}
+
+fn make_pairing_token(
+    state: &CoordinatorState,
+    ttl_secs: i64,
+    now: u64,
+) -> Result<(PairingWindow, String)> {
+    if ttl_secs <= 0 || ttl_secs > 86_400 {
+        return Err(anyhow!("Pairing TTL must be between 1 and 86400 seconds"));
+    }
+    let secret = random_token("")?;
+    let exp = now as i64 + ttl_secs;
+    let tok = PairingToken {
+        v: 1,
+        coord: state.listen_addr.clone(),
+        key_id: state.key_id.clone(),
+        pub_pem: state.public_pem.clone(),
+        secret: secret.clone(),
+        exp,
+    };
+    let encoded = tok.encode()?;
+    Ok((PairingWindow { secret, exp }, encoded))
+}
+
+pub async fn cmd_init(
+    name: &str,
+    bind: Option<&str>,
+    port: u16,
+    ttl_secs: i64,
+    serve: bool,
+    as_json: bool,
+) -> Result<()> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err(anyhow!("Pool name cannot be blank"));
+    }
+    if port == 0 {
+        return Err(anyhow!("Coordinator port must be non-zero"));
+    }
+
+    let ip = resolve_bind_ip(bind)?;
+    let listen_addr = SocketAddr::new(ip, port).to_string();
+    let now = now_unix();
+
+    let (key, mut state) = match load_coordinator()? {
+        Some(existing) => {
+            let der = load_coordinator_key()?;
+            let key = CoordinatorKey::from_pkcs8(&der)?;
+            let mut updated = existing;
+            updated.name = trimmed_name.to_string();
+            updated.listen_addr = listen_addr;
+            (key, updated)
+        }
+        None => {
+            let (key, der) = CoordinatorKey::generate()?;
+            save_coordinator_key(&der)?;
+            let pool_id = random_token("pool-")?[..21].to_string();
+            let fresh = CoordinatorState {
+                pool_id,
+                name: trimmed_name.to_string(),
+                listen_addr,
+                key_id: key.key_id().to_string(),
+                public_pem: key.public_pem().to_string(),
+                coord_build: llama::BUILD.to_string(),
+                plan_version: 1,
+                pairing: None,
+                devices: Vec::new(),
+                created_at: now,
+            };
+            (key, fresh)
+        }
+    };
+
+    let (window, encoded) = make_pairing_token(&state, ttl_secs, now)?;
+    state.pairing = Some(window.clone());
+    save_coordinator(&state)?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "pool_id": state.pool_id,
+                "name": state.name,
+                "listen_addr": state.listen_addr,
+                "key_id": key.key_id(),
+                "coord_build": state.coord_build,
+                "pairing_token": encoded,
+                "pairing_expires_at": window.exp,
+                "join_command": format!("knaix pool join {encoded}"),
+            }))?
+        );
+    } else {
+        println!("{} {}", "Local LAN pool ready:".green().bold(), state.name);
+        println!("  Pool ID:      {}", state.pool_id);
+        println!("  Coordinator:  {}", state.listen_addr);
+        println!("  Key ID:       {}", key.key_id());
+        println!("  llama.cpp:    {}", state.coord_build);
+        println!("  Pairing TTL:  {}s", ttl_secs);
+        println!();
+        println!("Run this on another machine on the same LAN to join:");
+        println!("  {}", format!("knaix pool join {encoded}").cyan());
+        if !serve {
+            println!();
+            println!(
+                "Start the listener with {} while workers enroll and heartbeat.",
+                "knaix pool init --serve".cyan()
+            );
+        }
+    }
+
+    if serve {
+        let bind_addr = parse_lan_endpoint(&state.listen_addr)?;
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .with_context(|| format!("Could not bind coordinator listener on {bind_addr}"))?;
+        let shared = SharedCoordinator::new(state, true);
+        let router = build_router(shared);
+        if !as_json {
+            eprintln!("Coordinator listening on http://{bind_addr} (Ctrl+C to stop)...");
+        }
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .context("Coordinator server exited with error")?;
+    }
+
+    Ok(())
+}
+
+pub fn cmd_pair(ttl_secs: i64, revoke: bool, as_json: bool) -> Result<()> {
+    let mut state = load_coordinator()?.ok_or_else(|| {
+        anyhow!(
+            "No local pool coordinator initialized on this machine. Run 'knaix pool init' first."
+        )
+    })?;
+
+    if revoke {
+        state.pairing = None;
+        save_coordinator(&state)?;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "revoked": true }))?
+            );
+        } else {
+            println!(
+                "Pairing window closed; no new workers can enroll until you run 'knaix pool pair'."
+            );
+        }
+        return Ok(());
+    }
+
+    let now = now_unix();
+    let (window, encoded) = make_pairing_token(&state, ttl_secs, now)?;
+    state.pairing = Some(window.clone());
+    save_coordinator(&state)?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "pool_id": state.pool_id,
+                "pairing_token": encoded,
+                "pairing_expires_at": window.exp,
+                "join_command": format!("knaix pool join {encoded}"),
+            }))?
+        );
+    } else {
+        println!("Fresh pairing token (valid for {}s):", ttl_secs);
+        println!("  {}", format!("knaix pool join {encoded}").cyan());
+    }
+    Ok(())
+}
+
+fn default_worker_name() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        if !h.trim().is_empty() {
+            return h.trim().to_string();
+        }
+    }
+    "lan-worker".to_string()
+}
+
+pub async fn cmd_join(
+    raw_token: &str,
+    name: Option<&str>,
+    gateway_port: u16,
+    max_memory: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
+    if gateway_port == 0 {
+        return Err(anyhow!("Worker gateway port must be non-zero"));
+    }
+    let now = now_unix();
+    let token = PairingToken::decode(raw_token, now as i64)?;
+    let max_bytes = match max_memory {
+        Some(raw) => Some(hardware::parse_size(raw)?),
+        None => None,
+    };
+
+    let offer = hardware::detect(None, max_bytes)?;
+    let worker_ip = detect_lan_ip();
+    let worker_endpoint = SocketAddr::new(worker_ip, gateway_port).to_string();
+    let worker_name = match name {
+        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ => default_worker_name(),
+    };
+
+    let backend_str = backend_name(offer.backend);
+    let payload = serde_json::to_vec(&json!({
+        "name": worker_name,
+        "endpoint": worker_endpoint,
+        "backend": backend_str,
+        "llama_build": llama::BUILD,
+        "total_memory_bytes": offer.total_bytes,
+        "usable_memory_bytes": offer.usable_bytes,
+    }))?;
+    let sig = hmac_sign(&token.secret, &payload);
+
+    let url = format!("http://{}/enroll", token.coord);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let res = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("x-knaix-signature", sig)
+        .body(payload)
+        .send()
+        .await
+        .with_context(|| format!("Could not reach coordinator at http://{}", token.coord))?;
+
+    if !res.status().is_success() {
+        let status = res.status();
+        let detail = res.text().await.unwrap_or_default();
+        return Err(anyhow!(
+            "Coordinator rejected enrollment ({status}): {detail}"
+        ));
+    }
+
+    let enrolled: EnrollResponse = res
+        .json()
+        .await
+        .context("Coordinator returned an invalid enrollment response")?;
+
+    let worker = WorkerState {
+        device_id: enrolled.device_id.clone(),
+        name: worker_name.clone(),
+        coordinator_addr: token.coord.clone(),
+        token: enrolled.token,
+        key_id: token.key_id.clone(),
+        public_pem: token.pub_pem,
+        gateway_port,
+        backend: backend_str.to_string(),
+        max_memory_bytes: max_bytes,
+        enrolled_at: now,
+    };
+    save_worker(&worker)?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "enrolled": true,
+                "device_id": enrolled.device_id,
+                "pool_id": enrolled.pool_id,
+                "name": worker_name,
+                "coordinator": token.coord,
+                "gateway_endpoint": worker_endpoint,
+                "key_id": token.key_id,
+                "backend": backend_str,
+                "usable_memory_bytes": offer.usable_bytes,
+            }))?
+        );
+    } else {
+        println!("{} {}", "Joined LAN pool:".green().bold(), enrolled.pool_id);
+        println!("  Device ID:    {}", enrolled.device_id);
+        println!("  Coordinator:  {} (key {})", token.coord, token.key_id);
+        println!("  Gateway:      {}", worker_endpoint);
+        println!(
+            "  Hardware:     {} ({:.1} GiB usable)",
+            backend_str,
+            offer.usable_bytes as f64 / GIB as f64
+        );
+    }
+    Ok(())
+}
+
+fn backend_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Metal => "metal",
+        Backend::Cuda => "cuda",
+        Backend::Vulkan => "vulkan",
+        Backend::Rocm => "rocm",
+        Backend::Cpu => "cpu",
+    }
+}
+
+pub fn cmd_ls(as_json: bool) -> Result<()> {
+    let state = load_coordinator()?.ok_or_else(|| {
+        anyhow!(
+            "No local pool coordinator initialized on this machine. Run 'knaix pool init' first."
+        )
+    })?;
+    let now = now_unix();
+
+    if as_json {
+        let items: Vec<_> = state
+            .devices
+            .iter()
+            .map(|d| {
+                json!({
+                    "device_id": d.device_id,
+                    "name": d.name,
+                    "online": is_online(d, now),
+                    "backend": d.backend,
+                    "usable_memory_bytes": d.usable_memory_bytes,
+                    "rtt_ms": d.rtt_ms,
+                    "llama_build": d.llama_build,
+                    "endpoint": d.endpoint,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "pool_id": state.pool_id,
+                "name": state.name,
+                "devices": items,
+            }))?
+        );
+        return Ok(());
+    }
+
+    if state.devices.is_empty() {
+        println!(
+            "No devices enrolled in '{}' yet. Run {} to print a join command.",
+            state.name,
+            "knaix pool pair".cyan()
+        );
+        return Ok(());
+    }
+
+    let mut table = Table::new();
+    table.load_preset(UTF8_FULL_CONDENSED);
+    table.set_header(vec![
+        "Device",
+        "Status",
+        "Backend",
+        "Usable RAM",
+        "RTT",
+        "Build",
+        "Endpoint",
+    ]);
+    for d in &state.devices {
+        let status = if is_online(d, now) {
+            "online".green().to_string()
+        } else {
+            "offline".red().to_string()
+        };
+        let rtt = match d.rtt_ms {
+            Some(ms) => format!("{ms:.1} ms"),
+            None => "-".to_string(),
+        };
+        table.add_row(vec![
+            d.name.clone(),
+            status,
+            d.backend.clone(),
+            format!("{:.1} GiB", d.usable_memory_bytes as f64 / GIB as f64),
+            rtt,
+            d.llama_build.clone(),
+            d.endpoint.clone(),
+        ]);
+    }
+    println!("{table}");
+    Ok(())
+}
+
+pub fn cmd_status(as_json: bool) -> Result<()> {
+    let coord = load_coordinator()?;
+    let worker = load_worker()?;
+    let now = now_unix();
+
+    if as_json {
+        let coord_json = coord.as_ref().map(|c| {
+            let online: Vec<_> = c.devices.iter().filter(|d| is_online(d, now)).collect();
+            let usable: u64 = online.iter().map(|d| d.usable_memory_bytes).sum();
+            let pairing_open = c.pairing.as_ref().is_some_and(|p| p.exp >= now as i64);
+            json!({
+                "pool_id": c.pool_id,
+                "name": c.name,
+                "listen_addr": c.listen_addr,
+                "key_id": c.key_id,
+                "coord_build": c.coord_build,
+                "devices_total": c.devices.len(),
+                "devices_online": online.len(),
+                "combined_usable_bytes": usable,
+                "pairing_open": pairing_open,
+            })
+        });
+        let worker_json = worker.as_ref().map(|w| {
+            json!({
+                "device_id": w.device_id,
+                "name": w.name,
+                "coordinator_addr": w.coordinator_addr,
+                "key_id": w.key_id,
+                "gateway_port": w.gateway_port,
+                "backend": w.backend,
+            })
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "coordinator": coord_json,
+                "worker": worker_json,
+            }))?
+        );
+        return Ok(());
+    }
+
+    if coord.is_none() && worker.is_none() {
+        println!(
+            "This machine is not in a local LAN pool. Run {} or {}.",
+            "knaix pool init".cyan(),
+            "knaix pool join <token>".cyan()
+        );
+        return Ok(());
+    }
+
+    if let Some(c) = coord {
+        let online: Vec<_> = c.devices.iter().filter(|d| is_online(d, now)).collect();
+        let usable: u64 = online.iter().map(|d| d.usable_memory_bytes).sum();
+        let pairing_str = match &c.pairing {
+            Some(p) if p.exp >= now as i64 => format!("open ({}s left)", p.exp - now as i64),
+            _ => "closed".to_string(),
+        };
+        println!("{} {} ({})", "Coordinator:".bold(), c.name, c.pool_id);
+        println!("  Address:   {}", c.listen_addr);
+        println!("  Key ID:    {}", c.key_id);
+        println!(
+            "  Devices:   {} online / {} enrolled",
+            online.len(),
+            c.devices.len()
+        );
+        println!(
+            "  Memory:    {:.1} GiB combined usable",
+            usable as f64 / GIB as f64
+        );
+        println!("  Pairing:   {pairing_str}");
+    }
+
+    if let Some(w) = worker {
+        println!("{} {} ({})", "Worker:".bold(), w.name, w.device_id);
+        println!(
+            "  Coordinator:  {} (pinned key {})",
+            w.coordinator_addr, w.key_id
+        );
+        println!("  Gateway port: {}", w.gateway_port);
+        println!("  Backend:      {}", w.backend);
+    }
+    Ok(())
+}
+
+pub fn cmd_models(as_json: bool) -> Result<()> {
+    let state = load_coordinator()?.ok_or_else(|| {
+        anyhow!(
+            "No local pool coordinator initialized on this machine. Run 'knaix pool init' first."
+        )
+    })?;
+    let advice = recommend_models(&state.devices, &state.coord_build, now_unix());
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&advice)?);
+        return Ok(());
+    }
+
+    println!(
+        "{} {} online device(s), {:.1} GiB combined usable memory",
+        "Pool capacity:".bold(),
+        advice.online_devices,
+        advice.total_usable_bytes as f64 / GIB as f64
+    );
+    let mut table = Table::new();
+    table.load_preset(UTF8_FULL_CONDENSED);
+    table.set_header(vec![
+        "Model", "Quant", "Weights", "Fits", "Devices", "Headroom",
+    ]);
+    for r in &advice.recommendations {
+        let fits = if r.fits {
+            "yes".green().to_string()
+        } else {
+            "no".dimmed().to_string()
+        };
+        let headroom = format!("{:+.1} GiB", r.headroom_bytes as f64 / GIB as f64);
+        table.add_row(vec![
+            r.label.clone(),
+            r.quantization.clone(),
+            format!("{:.1} GiB", r.weights_bytes as f64 / GIB as f64),
+            fits,
+            if r.fits {
+                r.devices_needed.to_string()
+            } else {
+                "-".into()
+            },
+            headroom,
+        ]);
+    }
+    println!("{table}");
+    Ok(())
+}
+
+pub async fn cmd_ping(as_json: bool) -> Result<()> {
+    let mut state = load_coordinator()?.ok_or_else(|| {
+        anyhow!(
+            "No local pool coordinator initialized on this machine. Run 'knaix pool init' first."
+        )
+    })?;
+    let key = CoordinatorKey::from_pkcs8(&load_coordinator_key()?)?;
+    let coord_ip = parse_lan_endpoint(&state.listen_addr)?.ip().to_string();
+    let now = now_unix() as i64;
+    let mut results = Vec::new();
+
+    for d in &mut state.devices {
+        let outcome = match parse_lan_endpoint(&d.endpoint) {
+            Ok(addr) => {
+                let ticket = key.sign_ticket(&TicketInput {
+                    pool_id: &state.pool_id,
+                    coord_id: &state.pool_id,
+                    device_id: &d.device_id,
+                    peer_ip: &coord_ip,
+                    plan_version: state.plan_version,
+                    now_unix: now,
+                    ttl_secs: DEFAULT_TICKET_TTL_SECS,
+                })?;
+                match ping_worker(addr, &ticket, Duration::from_secs(3)).await {
+                    Ok(ms) => {
+                        d.rtt_ms = Some(ms);
+                        d.last_seen_at = now_unix();
+                        Ok(ms)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        };
+
+        match outcome {
+            Ok(ms) => results.push(json!({
+                "device_id": d.device_id,
+                "name": d.name,
+                "endpoint": d.endpoint,
+                "ok": true,
+                "rtt_ms": ms,
+                "wifi_warning": ms >= WIFI_WARN_RTT_MS,
+            })),
+            Err(err) => results.push(json!({
+                "device_id": d.device_id,
+                "name": d.name,
+                "endpoint": d.endpoint,
+                "ok": false,
+                "error": err,
+            })),
+        }
+    }
+    save_coordinator(&state)?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "results": results }))?
+        );
+        return Ok(());
+    }
+    if results.is_empty() {
+        println!("No devices enrolled in '{}' yet.", state.name);
+        return Ok(());
+    }
+    for r in &results {
+        let name = r["name"].as_str().unwrap_or("");
+        if r["ok"] == true {
+            let ms = r["rtt_ms"].as_f64().unwrap_or(0.0);
+            let note = if r["wifi_warning"] == true {
+                " (high latency; wired Ethernet recommended)"
+            } else {
+                ""
+            };
+            println!("  {} {}: {:.2} ms{}", "ok".green(), name, ms, note.yellow());
+        } else {
+            let err = r["error"].as_str().unwrap_or("unreachable");
+            println!("  {} {}: {}", "fail".red(), name, err);
+        }
+    }
+    Ok(())
+}
+
+pub async fn cmd_plan(
+    model: &str,
+    weights_gib: f64,
+    context: u64,
+    bridge: bool,
+    as_json: bool,
+) -> Result<()> {
+    if !weights_gib.is_finite() || weights_gib <= 0.0 {
+        return Err(anyhow!("--weights-gib must be a positive number"));
+    }
+    let state = load_coordinator()?.ok_or_else(|| {
+        anyhow!(
+            "No local pool coordinator initialized on this machine. Run 'knaix pool init' first."
+        )
+    })?;
+    let spec = ModelSpec {
+        id: model.to_string(),
+        weights_bytes: (weights_gib * GIB as f64) as u64,
+        context_tokens: context,
+        kv_bytes_per_token: None,
+        rtt_ceiling_ms: None,
+    };
+    let plan = plan_pool(&state.devices, &spec, &state.coord_build, now_unix());
+
+    if !bridge {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            return Ok(());
+        }
+        if plan.feasible {
+            println!(
+                "{} {} across {} device(s) ({:.1} GiB allocated / {:.1} GiB required)",
+                "Plan feasible:".green().bold(),
+                model,
+                plan.selected.len(),
+                plan.allocated_bytes as f64 / GIB as f64,
+                plan.required_bytes as f64 / GIB as f64,
+            );
+            println!("  --tensor-split {}", plan.tensor_split);
+            for d in &plan.selected {
+                println!(
+                    "  - {} ({}, {:.1} GiB, share {:.1}%)",
+                    d.name,
+                    d.backend,
+                    d.usable_memory_bytes as f64 / GIB as f64,
+                    d.split_share * 100.0
+                );
+            }
+        } else {
+            println!(
+                "{} {}",
+                "Plan infeasible:".red().bold(),
+                plan.reason.as_deref().unwrap_or("insufficient capacity")
+            );
+            for ex in &plan.excluded {
+                println!("  - {} excluded: {}", ex.name, ex.reason);
+            }
+        }
+        for w in &plan.warnings {
+            println!("  {} {}", "warning:".yellow(), w);
+        }
+        return Ok(());
+    }
+
+    if !plan.feasible {
+        return Err(anyhow!(
+            "{}",
+            plan.reason
+                .unwrap_or_else(|| "Pool plan is infeasible".into())
+        ));
+    }
+    let (rpc_arg, handles) = open_plan_forwarders(&state, &plan).await?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "rpc": rpc_arg,
+                "tensor_split": plan.tensor_split,
+                "devices": plan.selected.len(),
+            }))?
+        );
+    } else {
+        println!("KVRPC/1 loopback forwarders active (Ctrl+C to stop):");
+        println!(
+            "  llama-server -m <model.gguf> --rpc {} --tensor-split {} -ngl 999",
+            rpc_arg, plan.tensor_split
+        );
+    }
+    let _ = tokio::signal::ctrl_c().await;
+    for h in handles {
+        h.abort();
+    }
+    Ok(())
+}
+
+/// Open authenticated `KVRPC/1` loopback forwarders for every worker in `plan`.
+pub async fn open_plan_forwarders(
+    state: &CoordinatorState,
+    plan: &crate::pool::planner::PoolPlan,
+) -> Result<(String, Vec<tokio::task::JoinHandle<()>>)> {
+    let key = Arc::new(CoordinatorKey::from_pkcs8(&load_coordinator_key()?)?);
+    let coord_ip = parse_lan_endpoint(&state.listen_addr)?.ip().to_string();
+    let mut rpc_addrs = Vec::new();
+    let mut handles = Vec::new();
+    for d in &plan.selected {
+        let worker_addr = parse_lan_endpoint(&d.endpoint)?;
+        let (local, handle) = spawn_forwarder(ForwardTarget {
+            worker_addr,
+            key: key.clone(),
+            pool_id: state.pool_id.clone(),
+            coord_id: state.pool_id.clone(),
+            coord_peer_ip: coord_ip.clone(),
+            device_id: d.device_id.clone(),
+            plan_version: state.plan_version,
+        })
+        .await?;
+        rpc_addrs.push(local.to_string());
+        handles.push(handle);
+    }
+    Ok((rpc_addrs.join(","), handles))
+}
+
+pub fn cmd_promote(ctx: &KnaixContext, as_json: bool) -> Result<()> {
+    let state = load_coordinator()?.ok_or_else(|| {
+        anyhow!(
+            "No local pool coordinator initialized on this machine. Run 'knaix pool init' first."
+        )
+    })?;
+    let signed_in = ctx
+        .config
+        .token
+        .as_ref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let steps = vec![
+        if signed_in {
+            "Already signed in to Kovalent.".to_string()
+        } else {
+            "Run 'knaix login' to sign in to your Kovalent account.".to_string()
+        },
+        "On each LAN worker machine, run 'knaix device join' to enroll onto your managed Tailscale mesh.".to_string(),
+        "On this coordinator, run 'knaix local connect' to link your local node or attach the devices to a cloud coordinator in the dashboard.".to_string(),
+    ];
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "pool_id": state.pool_id,
+                "name": state.name,
+                "enrolled_devices": state.devices.len(),
+                "signed_in": signed_in,
+                "steps": steps,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "{} {} ({} LAN device(s))",
+        "Graduate pool to Kovalent:".bold(),
+        state.name,
+        state.devices.len()
+    );
+    println!("LAN pooling works on one private network. Moving to Kovalent adds Tailscale WAN/NAT access, cloud coordinators, and team workspaces:");
+    for (i, step) in steps.iter().enumerate() {
+        println!("  {}. {}", i + 1, step);
+    }
+    Ok(())
+}
+
+pub async fn cmd_leave(coordinator: bool, as_json: bool) -> Result<()> {
+    if coordinator {
+        let removed = remove_coordinator()?;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "removed_coordinator": removed }))?
+            );
+        } else if removed {
+            println!("Removed local LAN pool coordinator state.");
+        } else {
+            println!("No local pool coordinator state found.");
+        }
+        return Ok(());
+    }
+
+    let Some(worker) = load_worker()? else {
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "left": false }))?
+            );
+        } else {
+            println!("This machine is not enrolled as a local pool worker.");
+        }
+        return Ok(());
+    };
+
+    // Best-effort unenroll notification to the coordinator before removing local state.
+    let url = format!(
+        "http://{}/devices/{}",
+        worker.coordinator_addr, worker.device_id
+    );
+    let notified = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    {
+        Ok(client) => client
+            .delete(&url)
+            .header("authorization", format!("Bearer {}", worker.token))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success()),
+        Err(_) => false,
+    };
+    remove_worker()?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "left": true,
+                "device_id": worker.device_id,
+                "coordinator_notified": notified,
+            }))?
+        );
+    } else {
+        println!("Left local LAN pool (device {}).", worker.device_id);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::state::POOL_ENV_LOCK;
+
+    #[test]
+    fn resolve_bind_ip_accepts_private_and_rejects_public_or_malformed() {
+        assert_eq!(
+            resolve_bind_ip(Some("127.0.0.1")).unwrap().to_string(),
+            "127.0.0.1"
+        );
+        assert!(resolve_bind_ip(Some("8.8.8.8")).is_err());
+        assert!(resolve_bind_ip(Some("not-an-ip")).is_err());
+        assert!(is_allowed_lan_ip(resolve_bind_ip(None).unwrap()));
+        assert_eq!(backend_name(Backend::Metal), "metal");
+        assert_eq!(backend_name(Backend::Cuda), "cuda");
+        assert_eq!(backend_name(Backend::Vulkan), "vulkan");
+        assert_eq!(backend_name(Backend::Rocm), "rocm");
+        assert_eq!(backend_name(Backend::Cpu), "cpu");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn init_pair_join_ls_status_models_and_leave_flow_end_to_end() {
+        let _guard = POOL_ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!("knaix-pool-e2e-{}", now_unix()));
+        std::env::set_var("KNAIX_POOL_DIR", &tmp);
+
+        // Status before anything is configured.
+        cmd_status(false).unwrap();
+        cmd_status(true).unwrap();
+        assert!(cmd_ls(false).is_err());
+        assert!(cmd_models(false).is_err());
+        assert!(cmd_pair(600, false, false).is_err());
+        assert!(cmd_init("  ", None, 50055, 600, false, false)
+            .await
+            .is_err());
+        assert!(cmd_init("desk", None, 0, 600, false, false).await.is_err());
+        assert!(cmd_init("desk", None, 50055, 0, false, false)
+            .await
+            .is_err());
+        assert!(cmd_join("bad", None, 0, None, false).await.is_err());
+
+        // Bind a real ephemeral coordinator port so `join` can enroll over loopback HTTP.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        cmd_init("home-lab", Some("127.0.0.1"), port, 600, false, true)
+            .await
+            .unwrap();
+        // Re-running init updates name/addr while keeping the same keypair.
+        cmd_init("home-lab-2", Some("127.0.0.1"), port, 600, false, false)
+            .await
+            .unwrap();
+
+        let state = load_coordinator().unwrap().unwrap();
+        let token = PairingToken {
+            v: 1,
+            coord: state.listen_addr.clone(),
+            key_id: state.key_id.clone(),
+            pub_pem: state.public_pem.clone(),
+            secret: state.pairing.as_ref().unwrap().secret.clone(),
+            exp: state.pairing.as_ref().unwrap().exp,
+        }
+        .encode()
+        .unwrap();
+
+        let shared = SharedCoordinator::new(state, true);
+        let router = build_router(shared);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        // Empty list / models before join.
+        cmd_ls(false).unwrap();
+        cmd_ls(true).unwrap();
+        cmd_models(false).unwrap();
+        cmd_models(true).unwrap();
+
+        // Join as a worker against the live coordinator.
+        cmd_join(&token, Some("test-mac"), 50052, None, true)
+            .await
+            .unwrap();
+        cmd_join(&token, None, 50053, Some("8GiB"), false)
+            .await
+            .unwrap();
+
+        // Now ls, status, models, ping, plan, and promote reflect the enrolled workers.
+        cmd_ls(false).unwrap();
+        cmd_ls(true).unwrap();
+        cmd_status(false).unwrap();
+        cmd_status(true).unwrap();
+        cmd_models(false).unwrap();
+        cmd_models(true).unwrap();
+
+        // Ping against a live KVRPC/1 gateway (first device) and a closed port (second device).
+        let mut st = load_coordinator().unwrap().unwrap();
+        let first_dev_id = st.devices[0].device_id.clone();
+        let pinned = crate::device::ticket::PinnedKey::from_pem(&st.public_pem).unwrap();
+        let gw = crate::device::gateway::Gateway::new(crate::device::gateway::Config {
+            key: pinned,
+            device_id: first_dev_id,
+            upstream: Arc::new(std::sync::RwLock::new(None)),
+            node_tag: None,
+            tailscale: None,
+            log: None,
+            now: crate::device::gateway::system_now,
+        });
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_task = tokio::spawn(async move {
+            let _ = gw.serve(gw_listener).await;
+        });
+        st.devices[0].endpoint = gw_addr.to_string();
+        save_coordinator(&st).unwrap();
+
+        cmd_ping(false).await.unwrap();
+        cmd_ping(true).await.unwrap();
+        let after_ping = load_coordinator().unwrap().unwrap();
+        assert!(after_ping.devices[0].rtt_ms.is_some());
+
+        // Plan feasible + open_plan_forwarders + infeasible paths + validation.
+        assert!(cmd_plan("bad", 0.0, 4096, false, false).await.is_err());
+        cmd_plan("small-7b", 4.0, 4096, false, false).await.unwrap();
+        cmd_plan("small-7b", 4.0, 4096, false, true).await.unwrap();
+        let feasible = plan_pool(
+            &after_ping.devices,
+            &ModelSpec {
+                id: "small-7b".into(),
+                weights_bytes: 4 * GIB,
+                context_tokens: 4096,
+                kv_bytes_per_token: None,
+                rtt_ceiling_ms: None,
+            },
+            &after_ping.coord_build,
+            now_unix(),
+        );
+        let (rpc_arg, fwd_handles) = open_plan_forwarders(&after_ping, &feasible).await.unwrap();
+        assert!(rpc_arg.starts_with("127.0.0.1:"));
+        for h in fwd_handles {
+            h.abort();
+        }
+        gw_task.abort();
+        cmd_plan("huge-405b", 250.0, 8192, false, false)
+            .await
+            .unwrap();
+        assert!(cmd_plan("huge-405b", 250.0, 8192, true, false)
+            .await
+            .is_err());
+
+        // Promote both signed-out and signed-in.
+        let mut ctx = KnaixContext {
+            client: reqwest::Client::new(),
+            config: crate::config::Config::default(),
+            output_format: "text".into(),
+            quiet: false,
+            verbose: false,
+        };
+        cmd_promote(&ctx, false).unwrap();
+        ctx.config.token = Some("jwt-token".into());
+        cmd_promote(&ctx, true).unwrap();
+
+        // Refresh & revoke pairing window.
+        cmd_pair(300, false, false).unwrap();
+        cmd_pair(300, false, true).unwrap();
+        cmd_pair(300, true, false).unwrap();
+        cmd_pair(300, true, true).unwrap();
+
+        // Leave as worker (notifies coordinator), then leave when already gone, then remove coordinator.
+        cmd_leave(false, false).await.unwrap();
+        cmd_leave(false, true).await.unwrap();
+        cmd_leave(false, false).await.unwrap();
+        cmd_leave(true, true).await.unwrap();
+        cmd_leave(true, false).await.unwrap();
+
+        server_task.abort();
+        std::env::remove_var("KNAIX_POOL_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -16,6 +16,7 @@ mod markdown;
 mod mcp;
 mod model_server;
 mod nodes;
+mod pool;
 mod project;
 mod redact;
 mod repl;
@@ -523,6 +524,12 @@ enum Commands {
     Device {
         #[clap(subcommand)]
         action: device::DeviceAction,
+    },
+
+    /// Account-free LAN compute pooling: split large models across your own machines
+    Pool {
+        #[clap(subcommand)]
+        action: pool::PoolAction,
     },
 
     /// Check everything a command needs, and say what to do about what is wrong
@@ -1787,6 +1794,7 @@ async fn run() -> Result<()> {
             LocalAction::Disconnect => local::disconnect().await?,
         },
         Commands::Device { action } => device::dispatch(&ctx, action).await?,
+        Commands::Pool { action } => pool::dispatch(&ctx, action).await?,
         Commands::Up => {
             nodes::up(&ctx).await?;
         }
