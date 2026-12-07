@@ -4,12 +4,14 @@
 //! own private LAN with zero cloud account, backed by the same sandboxed
 //! loopback `rpc-server` and Ed25519-ticketed `KVRPC/1` gateway from ADR 0013.
 
+pub mod bench;
 pub mod coordinator;
 pub mod crypto;
 pub mod forward;
 pub mod net;
 pub mod planner;
 pub mod state;
+pub mod worker;
 
 use crate::device::hardware::{self, Backend};
 use crate::device::llama;
@@ -96,6 +98,17 @@ pub enum PoolAction {
         max_memory: Option<String>,
     },
 
+    /// Run the LAN worker KVRPC/1 gateway and 15s heartbeat loop in the foreground
+    Worker {
+        /// Private LAN IP to bind the KVRPC/1 gateway on (auto-detected when omitted)
+        #[clap(long)]
+        bind: Option<String>,
+
+        /// Optional loopback rpc-server port to forward verified KVRPC/1 tunnels to
+        #[clap(long)]
+        rpc_port: Option<u16>,
+    },
+
     /// List machines enrolled in this local LAN pool
     #[clap(alias = "list")]
     Ls,
@@ -164,6 +177,9 @@ pub async fn dispatch(ctx: &KnaixContext, action: PoolAction) -> Result<()> {
                 as_json,
             )
             .await
+        }
+        PoolAction::Worker { bind, rpc_port } => {
+            worker::run_worker(bind.as_deref(), rpc_port, as_json).await
         }
         PoolAction::Ls => cmd_ls(as_json),
         PoolAction::Status => cmd_status(as_json),
