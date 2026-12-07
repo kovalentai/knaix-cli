@@ -232,9 +232,18 @@ pub async fn discover(remembered: Option<String>) -> Vec<FoundServer> {
         let url = url.trim_end_matches('/').to_string();
         targets.push((url.clone(), label_for(&url).to_string()));
     }
+    let pool_active = crate::pool::state::load_coordinator()
+        .ok()
+        .flatten()
+        .is_some_and(|c| !c.devices.is_empty());
     for (url, label) in CANDIDATES {
+        let display_label = if *url == "http://localhost:8081" && pool_active {
+            "Local LAN pool (llama-server)"
+        } else {
+            *label
+        };
         if !targets.iter().any(|(t, _)| t == url) {
-            targets.push((url.to_string(), label.to_string()));
+            targets.push((url.to_string(), display_label.to_string()));
         }
     }
     let probes = targets

@@ -237,6 +237,7 @@ mod tests {
                 exp: now_unix() as i64 + 600,
             }),
             devices: vec![],
+            daemon_pid: None,
             created_at: now_unix(),
         };
         let shared = SharedCoordinator::new(state, false);

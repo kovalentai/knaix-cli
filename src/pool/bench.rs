@@ -294,6 +294,7 @@ mod tests {
                     enrolled_at: now_unix() - 300,
                 },
             ],
+            daemon_pid: None,
             created_at: now_unix(),
         };
         save_coordinator(&state).unwrap();

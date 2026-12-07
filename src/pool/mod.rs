@@ -65,9 +65,20 @@ pub enum PoolAction {
         ttl: i64,
 
         /// Stay in the foreground serving LAN enrollment and heartbeats
-        #[clap(long)]
+        #[clap(long, conflicts_with = "daemon")]
         serve: bool,
+
+        /// Run the coordinator listener in the background (stop with 'knaix pool stop')
+        #[clap(long, conflicts_with = "serve")]
+        daemon: bool,
+
+        /// Internal flag for the detached background coordinator process
+        #[clap(long, hide = true)]
+        daemon_worker: bool,
     },
+
+    /// Stop a background pool coordinator started with 'knaix pool init --daemon'
+    Stop,
 
     /// Mint a fresh pairing token for joining LAN machines, or revoke the active one
     Pair {
@@ -161,7 +172,16 @@ pub async fn dispatch(ctx: &KnaixContext, action: PoolAction) -> Result<()> {
             port,
             ttl,
             serve,
-        } => cmd_init(&name, bind.as_deref(), port, ttl, serve, as_json).await,
+            daemon,
+            daemon_worker,
+        } => {
+            if daemon_worker {
+                cmd_serve_existing().await
+            } else {
+                cmd_init(&name, bind.as_deref(), port, ttl, serve, daemon, as_json).await
+            }
+        }
+        PoolAction::Stop => cmd_stop(as_json),
         PoolAction::Pair { ttl, revoke } => cmd_pair(ttl, revoke, as_json),
         PoolAction::Join {
             token,
@@ -243,6 +263,7 @@ pub async fn cmd_init(
     port: u16,
     ttl_secs: i64,
     serve: bool,
+    daemon: bool,
     as_json: bool,
 ) -> Result<()> {
     let trimmed_name = name.trim();
@@ -280,6 +301,7 @@ pub async fn cmd_init(
                 plan_version: 1,
                 pairing: None,
                 devices: Vec::new(),
+                daemon_pid: None,
                 created_at: now,
             };
             (key, fresh)
@@ -288,6 +310,20 @@ pub async fn cmd_init(
 
     let (window, encoded) = make_pairing_token(&state, ttl_secs, now)?;
     state.pairing = Some(window.clone());
+
+    let mut spawned_pid: Option<u32> = None;
+    if daemon {
+        if let Some(old_pid) = state.daemon_pid {
+            stop_pid(old_pid);
+        }
+        // Persist pairing token and listen_addr first so the detached child loads
+        // the exact state without rotating the token printed to the caller.
+        save_coordinator(&state)?;
+        let pid = spawn_coordinator_daemon()?;
+        state.daemon_pid = Some(pid);
+        spawned_pid = Some(pid);
+    }
+
     save_coordinator(&state)?;
 
     if as_json {
@@ -301,6 +337,7 @@ pub async fn cmd_init(
                 "coord_build": state.coord_build,
                 "pairing_token": encoded,
                 "pairing_expires_at": window.exp,
+                "daemon_pid": spawned_pid,
                 "join_command": format!("knaix pool join {encoded}"),
             }))?
         );
@@ -311,13 +348,21 @@ pub async fn cmd_init(
         println!("  Key ID:       {}", key.key_id());
         println!("  llama.cpp:    {}", state.coord_build);
         println!("  Pairing TTL:  {}s", ttl_secs);
+        if let Some(pid) = spawned_pid {
+            println!(
+                "  Background:   running (pid {}); stop with {}",
+                pid,
+                "knaix pool stop".cyan()
+            );
+        }
         println!();
         println!("Run this on another machine on the same LAN to join:");
         println!("  {}", format!("knaix pool join {encoded}").cyan());
-        if !serve {
+        if !serve && !daemon {
             println!();
             println!(
-                "Start the listener with {} while workers enroll and heartbeat.",
+                "Start the listener in the background with {} (or foreground with {}).",
+                "knaix pool init --daemon".cyan(),
                 "knaix pool init --serve".cyan()
             );
         }
@@ -341,6 +386,107 @@ pub async fn cmd_init(
             .context("Coordinator server exited with error")?;
     }
 
+    Ok(())
+}
+
+async fn cmd_serve_existing() -> Result<()> {
+    cmd_serve_existing_until(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+async fn cmd_serve_existing_until(
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let state = load_coordinator()?
+        .context("No local LAN pool initialized on this machine. Run 'knaix pool init' first.")?;
+    let bind_addr = parse_lan_endpoint(&state.listen_addr)?;
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .context("Could not bind coordinator listener")?;
+    let shared = SharedCoordinator::new(state, true);
+    let router = build_router(shared);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(stop)
+        .await
+        .context("Coordinator server exited with an error")
+}
+
+fn spawn_coordinator_daemon() -> Result<u32> {
+    let exe = std::env::current_exe().context("Could not locate knaix binary")?;
+    let log_path = crate::pool::state::coordinator_log_path()?;
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .context("Could not open coordinator log file")?;
+    let stderr_file = log_file.try_clone()?;
+
+    let child = std::process::Command::new(exe)
+        .args(["pool", "init", "--daemon-worker"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(stderr_file))
+        .spawn()
+        .context("Failed to launch background pool coordinator")?;
+    Ok(child.id())
+}
+
+#[cfg(unix)]
+fn stop_pid(pid: u32) -> bool {
+    if !crate::device::runner::alive(pid) {
+        return false;
+    }
+    if let Ok(raw) = libc::pid_t::try_from(pid) {
+        if raw > 0 {
+            unsafe {
+                libc::kill(raw, libc::SIGTERM);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn stop_pid(pid: u32) -> bool {
+    std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn cmd_stop(as_json: bool) -> Result<()> {
+    let mut state = load_coordinator()?
+        .context("No local LAN pool initialized on this machine. Run 'knaix pool init' first.")?;
+    let stopped_pid = state.daemon_pid.take();
+    let was_running = stopped_pid.is_some_and(stop_pid);
+    save_coordinator(&state)?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "stopped": was_running,
+                "pid": stopped_pid,
+            }))?
+        );
+    } else if was_running {
+        println!(
+            "{} Stopped background pool coordinator (pid {}).",
+            "✓".green(),
+            stopped_pid.unwrap_or(0)
+        );
+    } else {
+        println!(
+            "{} No background pool coordinator is running.",
+            "Info:".blue()
+        );
+    }
     Ok(())
 }
 
@@ -1076,11 +1222,14 @@ mod tests {
         assert!(cmd_ls(false).is_err());
         assert!(cmd_models(false).is_err());
         assert!(cmd_pair(600, false, false).is_err());
-        assert!(cmd_init("  ", None, 50055, 600, false, false)
+        assert!(cmd_stop(false).is_err());
+        assert!(cmd_init("  ", None, 50055, 600, false, false, false)
             .await
             .is_err());
-        assert!(cmd_init("desk", None, 0, 600, false, false).await.is_err());
-        assert!(cmd_init("desk", None, 50055, 0, false, false)
+        assert!(cmd_init("desk", None, 0, 600, false, false, false)
+            .await
+            .is_err());
+        assert!(cmd_init("desk", None, 50055, 0, false, false, false)
             .await
             .is_err());
         assert!(cmd_join("bad", None, 0, None, false).await.is_err());
@@ -1089,13 +1238,21 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        cmd_init("home-lab", Some("127.0.0.1"), port, 600, false, true)
+        cmd_init("home-lab", Some("127.0.0.1"), port, 600, false, false, true)
             .await
             .unwrap();
         // Re-running init updates name/addr while keeping the same keypair.
-        cmd_init("home-lab-2", Some("127.0.0.1"), port, 600, false, false)
-            .await
-            .unwrap();
+        cmd_init(
+            "home-lab-2",
+            Some("127.0.0.1"),
+            port,
+            600,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
 
         let state = load_coordinator().unwrap().unwrap();
         let token = PairingToken {
@@ -1191,6 +1348,22 @@ mod tests {
         assert!(cmd_plan("huge-405b", 250.0, 8192, true, false)
             .await
             .is_err());
+
+        // Exercise daemon stop + serve_existing_until cleanly in-process.
+        cmd_stop(false).unwrap();
+        cmd_stop(true).unwrap();
+        assert!(!stop_pid(999_999_999));
+        let free_sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let free_addr = free_sock.local_addr().unwrap().to_string();
+        drop(free_sock);
+        let orig_state = load_coordinator().unwrap().unwrap();
+        let mut ephemeral = orig_state.clone();
+        ephemeral.listen_addr = free_addr;
+        save_coordinator(&ephemeral).unwrap();
+        cmd_serve_existing_until(tokio::time::sleep(Duration::from_millis(15)))
+            .await
+            .unwrap();
+        save_coordinator(&orig_state).unwrap();
 
         // Promote both signed-out and signed-in.
         let mut ctx = KnaixContext {

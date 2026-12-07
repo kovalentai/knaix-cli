@@ -113,3 +113,73 @@ fn pool_init_status_ls_models_pair_plan_promote_and_leave_work_without_account()
     let leave_json: Value = serde_json::from_str(&leave.out).unwrap();
     assert_eq!(leave_json["removed_coordinator"], true);
 }
+
+#[cfg(unix)]
+#[test]
+fn pool_init_daemon_starts_background_coordinator_and_stop_terminates_it() {
+    let home = scratch_home("pool-daemon");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    drop(listener);
+
+    let init = knaix_signed_out(
+        &home,
+        "http://127.0.0.1:9",
+        &[
+            "-o",
+            "json",
+            "pool",
+            "init",
+            "--name",
+            "bg-cluster",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--daemon",
+        ],
+    );
+    assert_eq!(init.code, 0, "stdout={}\nstderr={}", init.out, init.err);
+    let init_json: Value = serde_json::from_str(&init.out).unwrap();
+    assert!(init_json["daemon_pid"].as_u64().is_some(), "{init_json}");
+
+    // Stop terminates the background coordinator cleanly.
+    let stop = knaix_signed_out(&home, "http://127.0.0.1:9", &["-o", "json", "pool", "stop"]);
+    assert_eq!(stop.code, 0, "stdout={}\nstderr={}", stop.out, stop.err);
+    let stop_json: Value = serde_json::from_str(&stop.out).unwrap();
+    assert_eq!(stop_json["stopped"], true, "{stop_json}");
+
+    // Second stop reports stopped=false cleanly in both JSON and text modes.
+    let stop2 = knaix_signed_out(&home, "http://127.0.0.1:9", &["-o", "json", "pool", "stop"]);
+    assert_eq!(stop2.code, 0, "{}", stop2.err);
+    let stop2_json: Value = serde_json::from_str(&stop2.out).unwrap();
+    assert_eq!(stop2_json["stopped"], false, "{stop2_json}");
+
+    // Restart with text output and stop with text output.
+    let init_text = knaix_signed_out(
+        &home,
+        "http://127.0.0.1:9",
+        &[
+            "pool",
+            "init",
+            "--name",
+            "bg-cluster",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--daemon",
+        ],
+    );
+    assert_eq!(init_text.code, 0, "{}", init_text.err);
+    assert!(init_text.out.contains("Background:"), "{}", init_text.out);
+    let stop_text = knaix_signed_out(&home, "http://127.0.0.1:9", &["pool", "stop"]);
+    assert_eq!(stop_text.code, 0, "{}", stop_text.err);
+    assert!(
+        stop_text
+            .out
+            .contains("Stopped background pool coordinator"),
+        "{}",
+        stop_text.out
+    );
+}
