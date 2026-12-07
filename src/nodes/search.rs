@@ -303,6 +303,7 @@ pub fn print_search_results(ctx: &KnaixContext, result: &SearchResult, full: boo
     }
 
     println!();
+    let mut truncated_source: Option<&str> = None;
     for m in &result.matches {
         let score_tag = m
             .score
@@ -315,6 +316,9 @@ pub fn print_search_results(ctx: &KnaixContext, result: &SearchResult, full: boo
             score_tag
         );
         let text = format_snippet(&m.content, full);
+        if !full && text.ends_with("...") && truncated_source.is_none() {
+            truncated_source = Some(m.source.as_str());
+        }
         for line in text.lines() {
             println!("    {}", line);
         }
@@ -336,6 +340,16 @@ pub fn print_search_results(ctx: &KnaixContext, result: &SearchResult, full: boo
         )
         .dimmed()
     ));
+    if let Some(src) = truncated_source {
+        if src != "your saved note (/remember)" && src != "unknown source" {
+            ctx.info(&format!(
+                "  {} Pass {} for full passages, or run {} to view the full document.",
+                "Tip:".dimmed(),
+                "--full".cyan(),
+                format!("knaix cat \"{src}\"").cyan()
+            ));
+        }
+    }
     Ok(())
 }
 

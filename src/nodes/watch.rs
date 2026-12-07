@@ -14,6 +14,7 @@ pub struct WatchOptions {
     pub upload: UploadOptions,
     pub initial_sync: bool,
     pub replace: bool,
+    pub prune: bool,
     pub interval: Duration,
     pub dry_run: bool,
 }
@@ -102,6 +103,52 @@ pub fn diff_snapshots(
         .collect()
 }
 
+/// Return paths that existed in `prev` and were deleted from `curr`.
+pub fn diff_removed(
+    prev: &BTreeMap<PathBuf, FileStamp>,
+    curr: &BTreeMap<PathBuf, FileStamp>,
+) -> Vec<PathBuf> {
+    prev.keys()
+        .filter(|path| !curr.contains_key(*path))
+        .cloned()
+        .collect()
+}
+
+async fn prune_paths(
+    ctx: &KnaixContext,
+    target: Option<&Target>,
+    root: &Path,
+    paths: &[PathBuf],
+    dry_run: bool,
+) -> usize {
+    let mut pruned = 0usize;
+    for path in paths {
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("document")
+            .to_string();
+
+        if dry_run {
+            println!("  {} {}", "would prune".dimmed(), rel.display());
+            pruned += 1;
+            continue;
+        }
+
+        let Some(target) = target else {
+            continue;
+        };
+        let ids = superseded_by(ctx, target, &name, true).await;
+        if !ids.is_empty() {
+            remove_superseded(ctx, target, &ids, &name).await;
+            ctx.info(&format!("  {} Pruned {}", "✓".green(), rel.display()));
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
 /// Watch `dir` and sync created/modified files until `Ctrl-C`.
 pub async fn watch(
     ctx: &KnaixContext,
@@ -168,7 +215,7 @@ async fn watch_until(
         return Err(anyhow!("--interval must be at least 1 second.")).coded(Code::Usage);
     }
 
-    let (mut baseline, blocked) = snapshot_dir(root, &opts.upload)?;
+    let (mut baseline, mut prev_blocked) = snapshot_dir(root, &opts.upload)?;
     ctx.info(&format!(
         "{} Watching {} ({} file{}, polling every {}s). Press Ctrl-C to stop.",
         "Info:".blue(),
@@ -177,17 +224,18 @@ async fn watch_until(
         if baseline.len() == 1 { "" } else { "s" },
         opts.interval.as_secs()
     ));
-    if blocked > 0 {
+    if prev_blocked > 0 {
         ctx.info(&format!(
             "  {} Skipped {} sensitive/secret file{} (pass {} to override).",
             "Note:".yellow(),
-            blocked,
-            if blocked == 1 { "" } else { "s" },
+            prev_blocked,
+            if prev_blocked == 1 { "" } else { "s" },
             "--allow-secrets".cyan()
         ));
     }
 
     let mut total_synced = 0usize;
+    let mut total_pruned = 0usize;
     if opts.initial_sync && !baseline.is_empty() {
         let initial: Vec<PathBuf> = baseline.keys().cloned().collect();
         total_synced += sync_paths(ctx, target, root, &initial, opts.replace, opts.dry_run).await;
@@ -202,24 +250,53 @@ async fn watch_until(
         tokio::select! {
             _ = &mut stop => break,
             _ = ticker.tick() => {
-                let Ok((current, _)) = snapshot_dir(root, &opts.upload) else {
+                let Ok((current, blocked_now)) = snapshot_dir(root, &opts.upload) else {
                     continue;
                 };
+                if blocked_now > prev_blocked {
+                    let newly_blocked = blocked_now - prev_blocked;
+                    ctx.info(&format!(
+                        "  {} Skipped {} newly detected sensitive/secret file{} (pass {} to override).",
+                        "Note:".yellow(),
+                        newly_blocked,
+                        if newly_blocked == 1 { "" } else { "s" },
+                        "--allow-secrets".cyan()
+                    ));
+                }
+                prev_blocked = blocked_now;
+
                 let changed = diff_snapshots(&baseline, &current);
                 if !changed.is_empty() {
                     total_synced +=
                         sync_paths(ctx, target, root, &changed, opts.replace, opts.dry_run).await;
+                }
+                if opts.prune {
+                    let removed = diff_removed(&baseline, &current);
+                    if !removed.is_empty() {
+                        total_pruned +=
+                            prune_paths(ctx, target, root, &removed, opts.dry_run).await;
+                    }
                 }
                 baseline = current;
             }
         }
     }
 
+    let prune_note = if total_pruned > 0 {
+        format!(
+            ", pruned {} deleted file{}",
+            total_pruned,
+            if total_pruned == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
     ctx.info(&format!(
-        "\n{} Stopped watching. Synced {} file{}.",
+        "\n{} Stopped watching. Synced {} file{}{}.",
         "Info:".blue(),
         total_synced,
-        if total_synced == 1 { "" } else { "s" }
+        if total_synced == 1 { "" } else { "s" },
+        prune_note
     ));
     Ok(total_synced)
 }
@@ -341,6 +418,7 @@ mod tests {
             upload: default_upload_opts(),
             initial_sync: true,
             replace: true,
+            prune: false,
             interval: Duration::from_millis(40),
             dry_run: false,
         };
@@ -354,6 +432,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watch_prune_tracks_and_removes_deleted_files_and_reports_new_secrets() {
+        let home = crate::config::ScratchHome::new();
+        let dir = home.0.join("prune-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let doomed = dir.join("old.md");
+        std::fs::write(&doomed, "initial content").unwrap();
+
+        let (snap1, _) = snapshot_dir(&dir, &default_upload_opts()).unwrap();
+        std::fs::remove_file(&doomed).unwrap();
+        let (snap2, _) = snapshot_dir(&dir, &default_upload_opts()).unwrap();
+        assert_eq!(diff_removed(&snap1, &snap2), vec![doomed.clone()]);
+
+        // Live dry-run prune + newly added secret file during watch loop.
+        std::fs::write(&doomed, "initial content").unwrap();
+        let dir_for_writer = dir.clone();
+        let stop = async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            std::fs::remove_file(dir_for_writer.join("old.md")).unwrap();
+            std::fs::write(dir_for_writer.join(".env"), "TOKEN=secret").unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        };
+        let opts = WatchOptions {
+            upload: default_upload_opts(),
+            initial_sync: true,
+            replace: true,
+            prune: true,
+            interval: Duration::from_millis(25),
+            dry_run: true,
+        };
+        let synced = watch_until(&test_ctx(), None, &dir, &opts, stop)
+            .await
+            .unwrap();
+        assert_eq!(synced, 1);
+    }
+
+    #[tokio::test]
     async fn watch_dry_run_and_zero_interval_validation() {
         let home = crate::config::ScratchHome::new();
         let dir = home.0.join("dry");
@@ -364,6 +478,7 @@ mod tests {
             upload: default_upload_opts(),
             initial_sync: true,
             replace: true,
+            prune: false,
             interval: Duration::ZERO,
             dry_run: true,
         };
