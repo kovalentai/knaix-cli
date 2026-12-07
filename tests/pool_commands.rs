@@ -70,6 +70,16 @@ fn pool_init_status_ls_models_pair_plan_promote_and_leave_work_without_account()
     let ping = knaix_signed_out(&home, "http://127.0.0.1:9", &["-o", "json", "pool", "ping"]);
     assert_eq!(ping.code, 0, "{}", ping.err);
 
+    let bench = knaix_signed_out(
+        &home,
+        "http://127.0.0.1:9",
+        &["-o", "json", "bench", "--pool", "--weights-gib", "19.9"],
+    );
+    assert_eq!(bench.code, 0, "{}", bench.err);
+    let bench_json: Value = serde_json::from_str(&bench.out).unwrap();
+    assert_eq!(bench_json["pool_name"], "desk-cluster");
+    assert_eq!(bench_json["feasible"], false);
+
     let promote = knaix_signed_out(
         &home,
         "http://127.0.0.1:9",

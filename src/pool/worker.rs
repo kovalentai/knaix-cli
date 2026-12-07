@@ -1,0 +1,332 @@
+//! Long-running LAN pool worker daemon (`knaix pool worker`, ADR 0016).
+//!
+//! Runs the existing `KVRPC/1` Ed25519 gateway (`crate::device::gateway::Gateway`)
+//! on this machine's private LAN address using the coordinator public key pinned
+//! at `knaix pool join`, and sends periodic heartbeats to the coordinator.
+
+use crate::device::gateway::{self, Config as GatewayConfig, Gateway, SharedUpstream, Upstream};
+use crate::device::hardware;
+use crate::device::llama;
+use crate::device::ticket::PinnedKey;
+use crate::pool::net::{detect_lan_ip, is_allowed_lan_ip};
+use crate::pool::state::{load_worker, WorkerState};
+use anyhow::{anyhow, Context, Result};
+use serde::Deserialize;
+use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub struct HeartbeatReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Send one authenticated heartbeat (`Authorization: Bearer kvl_...`) to the
+/// local LAN coordinator and return any build or capacity warnings.
+pub async fn send_worker_heartbeat(
+    client: &reqwest::Client,
+    worker: &WorkerState,
+    endpoint: &str,
+    llama_build: &str,
+    total_memory_bytes: u64,
+    usable_memory_bytes: u64,
+) -> Result<HeartbeatReply> {
+    let url = format!("http://{}/heartbeat", worker.coordinator_addr);
+    let res = client
+        .post(&url)
+        .header("authorization", format!("Bearer {}", worker.token))
+        .json(&json!({
+            "endpoint": endpoint,
+            "backend": worker.backend,
+            "llama_build": llama_build,
+            "total_memory_bytes": total_memory_bytes,
+            "usable_memory_bytes": usable_memory_bytes,
+        }))
+        .send()
+        .await
+        .with_context(|| format!("Could not reach coordinator at {url}"))?;
+
+    if !res.status().is_success() {
+        let status = res.status();
+        let detail = res.text().await.unwrap_or_default();
+        return Err(anyhow!("Coordinator heartbeat failed ({status}): {detail}"));
+    }
+
+    res.json::<HeartbeatReply>()
+        .await
+        .context("Coordinator returned an invalid heartbeat response")
+}
+
+/// Resolve the worker gateway bind IP (fail-closed on public addresses).
+pub fn resolve_worker_bind(bind: Option<&str>) -> Result<IpAddr> {
+    match bind {
+        Some(raw) => {
+            let ip: IpAddr = raw
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Gateway bind '{}' must be a valid IP address", raw))?;
+            if !is_allowed_lan_ip(ip) {
+                return Err(anyhow!(
+                    "Gateway bind '{}' is outside private LAN / Tailscale / loopback ranges",
+                    ip
+                ));
+            }
+            Ok(ip)
+        }
+        None => Ok(detect_lan_ip()),
+    }
+}
+
+/// Build the `KVRPC/1` gateway configured for a LAN worker (pinned coordinator
+/// key, no Tailscale WhoIs requirement, optional loopback `rpc-server` port).
+pub fn build_lan_gateway(
+    worker: &WorkerState,
+    rpc_port: Option<u16>,
+) -> Result<(Arc<Gateway>, SharedUpstream)> {
+    let key = PinnedKey::from_pem(&worker.public_pem)
+        .context("Stored coordinator public key is invalid")?;
+    let upstream: SharedUpstream = Arc::new(RwLock::new(rpc_port.map(Upstream::Tcp)));
+    let gw = Gateway::new(GatewayConfig {
+        key,
+        device_id: worker.device_id.clone(),
+        upstream: upstream.clone(),
+        node_tag: None,
+        tailscale: None,
+        log: None,
+        now: gateway::system_now,
+    });
+    Ok((gw, upstream))
+}
+
+/// Run the LAN worker gateway and 15s heartbeat loop in the foreground.
+pub async fn run_worker(bind: Option<&str>, rpc_port: Option<u16>, as_json: bool) -> Result<()> {
+    let worker = load_worker()?.ok_or_else(|| {
+        anyhow!("This machine is not enrolled in a local LAN pool. Run 'knaix pool join <token>' first.")
+    })?;
+    let ip = resolve_worker_bind(bind)?;
+    let gw_addr = SocketAddr::new(ip, worker.gateway_port);
+    let (gw, _upstream) = build_lan_gateway(&worker, rpc_port)?;
+    let listener = TcpListener::bind(gw_addr)
+        .await
+        .with_context(|| format!("Could not bind KVRPC/1 gateway on {gw_addr}"))?;
+    let actual_addr = listener.local_addr()?;
+
+    let offer = hardware::detect(None, worker.max_memory_bytes)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let endpoint = actual_addr.to_string();
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "device_id": worker.device_id,
+                "gateway": endpoint,
+                "coordinator": worker.coordinator_addr,
+                "key_id": worker.key_id,
+                "rpc_port": rpc_port,
+            }))?
+        );
+    } else {
+        println!(
+            "LAN worker '{}' listening on {} (pinned key {}, Ctrl+C to stop)",
+            worker.name, endpoint, worker.key_id
+        );
+    }
+
+    // Immediate heartbeat on startup so the coordinator sees this worker online right away.
+    if let Ok(reply) = send_worker_heartbeat(
+        &client,
+        &worker,
+        &endpoint,
+        llama::BUILD,
+        offer.total_bytes,
+        offer.usable_bytes,
+    )
+    .await
+    {
+        for w in reply.warnings {
+            if !as_json {
+                eprintln!("warning: {w}");
+            }
+        }
+    }
+
+    let gw_task = tokio::spawn(async move {
+        let _ = gw.serve(listener).await;
+    });
+
+    let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = ticker.tick() => {
+                let _ = send_worker_heartbeat(
+                    &client,
+                    &worker,
+                    &endpoint,
+                    llama::BUILD,
+                    offer.total_bytes,
+                    offer.usable_bytes,
+                )
+                .await;
+            }
+        }
+    }
+
+    gw_task.abort();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::coordinator::{build_router, EnrollResponse, SharedCoordinator};
+    use crate::pool::crypto::{hmac_sign, CoordinatorKey, TicketInput};
+    use crate::pool::forward::ping_worker;
+    use crate::pool::state::{now_unix, CoordinatorState, PairingWindow};
+
+    #[test]
+    fn resolve_worker_bind_enforces_private_lan_ips() {
+        assert_eq!(
+            resolve_worker_bind(Some("127.0.0.1")).unwrap().to_string(),
+            "127.0.0.1"
+        );
+        assert!(resolve_worker_bind(Some("8.8.8.8")).is_err());
+        assert!(resolve_worker_bind(Some("bad-ip")).is_err());
+        assert!(is_allowed_lan_ip(resolve_worker_bind(None).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn lan_worker_gateway_and_heartbeat_work_end_to_end() {
+        let (key, _) = CoordinatorKey::generate().unwrap();
+        let secret = "b".repeat(64);
+        let state = CoordinatorState {
+            pool_id: "pool-w".into(),
+            name: "work".into(),
+            listen_addr: "127.0.0.1:0".into(),
+            key_id: key.key_id().into(),
+            public_pem: key.public_pem().into(),
+            coord_build: llama::BUILD.into(),
+            plan_version: 1,
+            pairing: Some(PairingWindow {
+                secret: secret.clone(),
+                exp: now_unix() as i64 + 600,
+            }),
+            devices: vec![],
+            created_at: now_unix(),
+        };
+        let shared = SharedCoordinator::new(state, false);
+        let coord_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_addr = coord_listener.local_addr().unwrap();
+        let app = build_router(shared);
+        let coord_task = tokio::spawn(async move {
+            let _ = axum::serve(coord_listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let enroll_body = serde_json::to_vec(&json!({
+            "name": "worker-1",
+            "endpoint": "127.0.0.1:50052",
+            "backend": "metal",
+            "llama_build": llama::BUILD,
+            "total_memory_bytes": 32_u64 << 30,
+            "usable_memory_bytes": 24_u64 << 30,
+        }))
+        .unwrap();
+        let enrolled: EnrollResponse = client
+            .post(format!("http://{coord_addr}/enroll"))
+            .header("x-knaix-signature", hmac_sign(&secret, &enroll_body))
+            .body(enroll_body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let worker = WorkerState {
+            device_id: enrolled.device_id.clone(),
+            name: "worker-1".into(),
+            coordinator_addr: coord_addr.to_string(),
+            token: enrolled.token,
+            key_id: key.key_id().into(),
+            public_pem: key.public_pem().into(),
+            gateway_port: 0,
+            backend: "metal".into(),
+            max_memory_bytes: None,
+            enrolled_at: now_unix(),
+        };
+
+        // Start real KVRPC/1 gateway from build_lan_gateway and verify ping succeeds.
+        let (gw, _) = build_lan_gateway(&worker, None).unwrap();
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_task = tokio::spawn(async move {
+            let _ = gw.serve(gw_listener).await;
+        });
+
+        let ticket = key
+            .sign_ticket(&TicketInput {
+                pool_id: "pool-w",
+                coord_id: "pool-w",
+                device_id: &worker.device_id,
+                peer_ip: "127.0.0.1",
+                plan_version: 1,
+                now_unix: now_unix() as i64,
+                ttl_secs: 60,
+            })
+            .unwrap();
+        assert!(ping_worker(gw_addr, &ticket, Duration::from_secs(3))
+            .await
+            .is_ok());
+
+        // Valid heartbeat succeeds with no warnings.
+        let reply = send_worker_heartbeat(
+            &client,
+            &worker,
+            &gw_addr.to_string(),
+            llama::BUILD,
+            32_u64 << 30,
+            24_u64 << 30,
+        )
+        .await
+        .unwrap();
+        assert!(reply.ok);
+        assert!(reply.warnings.is_empty());
+
+        // Bad token returns error cleanly.
+        let bad_worker = WorkerState {
+            token: "kvl_invalid".into(),
+            ..worker.clone()
+        };
+        assert!(send_worker_heartbeat(
+            &client,
+            &bad_worker,
+            &gw_addr.to_string(),
+            llama::BUILD,
+            32_u64 << 30,
+            24_u64 << 30,
+        )
+        .await
+        .is_err());
+
+        // Bad PEM rejected by build_lan_gateway.
+        let bad_pem = WorkerState {
+            public_pem: "nope".into(),
+            ..worker
+        };
+        assert!(build_lan_gateway(&bad_pem, None).is_err());
+
+        gw_task.abort();
+        coord_task.abort();
+    }
+}
