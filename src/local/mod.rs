@@ -24,7 +24,7 @@ pub mod native;
 mod relay;
 mod setup;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use docker::docker_version;
 #[cfg(test)]
 use docker::image_matches;

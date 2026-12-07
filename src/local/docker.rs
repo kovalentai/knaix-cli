@@ -289,17 +289,14 @@ fn runtime_on_path(rt: ContainerRuntime) -> bool {
             return false;
         };
         std::env::split_paths(&paths).any(|dir| {
-            let candidate = dir.join(bin);
-            if candidate.is_file() {
-                return true;
-            }
             #[cfg(windows)]
             {
-                if dir.join(format!("{bin}.exe")).is_file() {
-                    return true;
-                }
+                dir.join(bin).is_file() || dir.join(format!("{bin}.exe")).is_file()
             }
-            false
+            #[cfg(not(windows))]
+            {
+                dir.join(bin).is_file()
+            }
         })
     }
 }
@@ -492,7 +489,7 @@ pub fn container_runtime_version(wait: Duration) -> (ContainerRuntime, Probe) {
 }
 
 /// The container runtime's version, within the probe deadline (test helper).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn docker_version(wait: Duration) -> Probe {
     container_runtime_version(wait).1
 }
