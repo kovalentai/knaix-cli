@@ -567,10 +567,6 @@ pub(super) fn runtime_available(rt: ContainerRuntime) -> Result<()> {
         .coded(Code::Precondition)
 }
 
-pub(super) fn docker_available() -> Result<()> {
-    runtime_available(active_container_runtime())
-}
-
 /// Container state as the runtime reports it: running, exited, or absent.
 pub fn container_state_with(rt: ContainerRuntime) -> Option<String> {
     runtime_cmd(rt, &["inspect", "--format", "{{.State.Status}}", CONTAINER]).ok()

@@ -246,7 +246,9 @@ fn podman_flag_and_container_auto_detection_work_end_to_end() {
     });
 
     let fake_bin = install_fake_podman(&home, port);
-    let path_with_podman = format!("{}:/usr/bin:/bin", fake_bin.display());
+    // Deliberately put ONLY fake_bin on PATH (matching local_commands.rs) so a
+    // host `/usr/bin/docker` on CI runners cannot shadow `--container` auto-detection.
+    let path_with_podman = fake_bin.display().to_string();
 
     let run_podman_env = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_knaix"))

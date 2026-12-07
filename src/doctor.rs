@@ -430,17 +430,26 @@ fn check_docker(intent: &Intent) -> Check {
 }
 
 async fn check_local_node(ctx: &KnaixContext, intent: &Intent) -> Check {
-    // Bounded, for the same reason the docker check is: asking about the
+    // Bounded, for the same reason the runtime check is: asking about the
     // container goes through the same daemon that may be the thing wrong.
     let local = crate::local::summarize_within(crate::local::PROBE_WAIT);
+    let node = crate::local::load();
+    let is_native = node
+        .as_ref()
+        .is_some_and(|n| n.engine == crate::local::LocalEngine::Native);
+    let subject = if is_native {
+        "native local node"
+    } else {
+        "container"
+    };
     let is_default = matches!(intent, Intent::Local);
     let start = Some(crate::brand::cmd("local up"));
 
     if local.state != "running" {
         let detail = match local.state.as_str() {
             "none" => "none on this machine".to_string(),
-            "unknown" => "docker did not say whether a container is running".to_string(),
-            other => format!("container is {other}"),
+            "unknown" => "container runtime did not say whether a container is running".to_string(),
+            other => format!("{subject} is {other}"),
         };
         // Not running is only a failure when it is the node commands address,
         // and the target check reports that, so this one stays a warning.
@@ -450,7 +459,7 @@ async fn check_local_node(ctx: &KnaixContext, intent: &Intent) -> Check {
     let Some(url) = local.url else {
         return Check::warn(
             "local node",
-            "the container is running but no port was recorded",
+            format!("the {subject} is running but no port was recorded"),
             start,
         );
     };
@@ -460,7 +469,6 @@ async fn check_local_node(ctx: &KnaixContext, intent: &Intent) -> Check {
             // Naming the model, the way `local status` does. Which model is
             // answering is the fact someone checking their setup most wants
             // confirmed, and reporting only its address withholds it.
-            let node = crate::local::load();
             let answers = match node.as_ref().and_then(|n| n.model_url.as_deref()) {
                 Some(server) => match node.as_ref().and_then(|n| n.model.as_deref()) {
                     Some(model) => format!("answering with {model} at {server}"),
@@ -477,7 +485,7 @@ async fn check_local_node(ctx: &KnaixContext, intent: &Intent) -> Check {
         ),
         None => Check::warn(
             "local node",
-            format!("the container is running but {url} did not answer"),
+            format!("the {subject} is running but {url} did not answer"),
             Some(crate::brand::cmd("local logs")),
         ),
     }
@@ -530,7 +538,7 @@ async fn check_target(
                 // "unknown" means docker never answered, so whether a node is
                 // running is the one thing this check could not establish.
                 let detail = if state == "unknown" {
-                    "local is the default node, but docker did not say whether it is running"
+                    "local is the default node, but the container runtime did not say whether it is running"
                 } else {
                     "local is the default node, but no local node is running"
                 };

@@ -470,6 +470,7 @@ enum Commands {
     ///
     /// Session commands:
     ///   /help              Show the commands
+    ///   /search <query>    Search the knowledge base without generating an answer
     ///   /source <n>        Print passage [n] from the last answer in full
     ///   /brief /normal /detailed
     ///                      How much detail answers carry
@@ -759,7 +760,7 @@ enum ContextAction {
 
 #[derive(Subcommand)]
 enum LocalAction {
-    /// Start the local node (pulls the image the first time)
+    /// Start the local node (native by default; or --docker / --podman / --container)
     Up {
         /// Host port to publish the node on
         #[clap(long)]
@@ -835,7 +836,7 @@ enum LocalAction {
     /// Show whether the local node is running and healthy
     Status,
 
-    /// Show the local node's container logs
+    /// Show the local node's logs
     Logs {
         /// Number of lines to show
         #[clap(short, long, default_value = "50")]

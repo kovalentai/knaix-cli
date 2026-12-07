@@ -909,7 +909,7 @@ fn status_says_whether_the_node_runs_answers_and_with_what() {
     let empty: Value = serde_json::from_str(&status("json").out).unwrap();
     assert_eq!(
         empty,
-        json!({"running": false, "healthy": false, "state": null, "engine": null, "containerRuntime": null, "pid": null, "url": null,
+        json!({"running": false, "healthy": false, "state": null, "engine": null, "containerRuntime": null, "pid": null, "dataDir": null, "url": null,
                "modelUrl": null, "model": null, "instanceId": null, "image": null})
     );
 
@@ -922,7 +922,7 @@ fn status_says_whether_the_node_runs_answers_and_with_what() {
     let full: Value = serde_json::from_str(&status("json").out).unwrap();
     assert_eq!(
         full,
-        json!({"running": true, "healthy": true, "state": "running", "engine": "container", "containerRuntime": null, "pid": null,
+        json!({"running": true, "healthy": true, "state": "running", "engine": "container", "containerRuntime": null, "pid": null, "dataDir": null,
                "url": format!("http://127.0.0.1:{}", node.port),
                "modelUrl": "http://localhost:11434", "model": "llama3",
                "instanceId": INSTANCE, "image": IMAGE})
@@ -1070,16 +1070,17 @@ fn connect_is_refused_until_there_is_a_running_node_and_a_session() {
         assert!(r.err.contains(want), "wanted {want:?}: {}", r.err);
     };
 
-    // Without the /bin `connected` adds: on Linux that is /usr/bin, where a
-    // real docker lives.
-    refused(local(&home, &["connect"]), 7, "Docker is not installed");
-    let docker = docker(&home);
+    // With no local.json, connect refuses with a precondition (native mode needs no Docker).
     refused(
-        connected(&home, &node, &["connect"]),
-        1,
+        local(&home, &["connect"]),
+        7,
         "No local node. Start one with 'knaix local up'.",
     );
+    // With a container local.json and no Docker on PATH, connect reports Docker missing.
     record(&home, node.port, json!({}));
+    refused(local(&home, &["connect"]), 7, "Docker is not installed");
+
+    let docker = docker(&home);
     refused(
         connected(&home, &node, &["connect"]),
         1,

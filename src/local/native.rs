@@ -142,7 +142,7 @@ pub fn discover_runtime() -> Result<NativeRuntimeLayout> {
             anyhow!(
                 "No native Node Runtime found at {}.\n\
                  Install the runtime bundle into {} (or set KNAIX_NATIVE_RUNTIME_DIR), \
-                 or run 'knaix local up --container' to use Docker instead.",
+                 or run 'knaix local up --container' (or --docker / --podman) to use a container instead.",
                 dir.display(),
                 dir.display()
             )
@@ -185,7 +185,7 @@ fn verify_node_binary(bin: &Path) -> Result<()> {
         .output()
         .with_context(|| {
             format!(
-                "Could not execute Node.js at '{}'. Install Node.js 20+ or pass --container to use Docker.",
+                "Could not execute Node.js at '{}'. Install Node.js 20+ or pass --container (--docker / --podman) to use a container.",
                 bin.display()
             )
         })

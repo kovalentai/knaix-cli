@@ -595,12 +595,20 @@ async fn probe_local(ctx: &KnaixContext, deep: bool) -> Option<NodeRow> {
     let node = crate::local::load()?;
     let base = node.base_url();
 
-    // Every docker call shells out and blocks, so it goes to a blocking thread
-    // rather than stalling the runtime the other probes are running on.
-    let state = tokio::task::spawn_blocking(crate::local::container_state)
-        .await
-        .ok()
-        .flatten();
+    let state = if node.engine == crate::local::LocalEngine::Native {
+        Some(if crate::local::native::is_native_running(&node) {
+            "running".to_string()
+        } else {
+            "stopped".to_string()
+        })
+    } else {
+        // Every container call shells out and blocks, so it goes to a blocking
+        // thread rather than stalling the runtime the other probes are running on.
+        tokio::task::spawn_blocking(crate::local::container_state)
+            .await
+            .ok()
+            .flatten()
+    };
 
     let mut row = NodeRow {
         id: crate::local::LOCAL_NODE_ID.to_string(),
@@ -658,13 +666,15 @@ async fn probe_local(ctx: &KnaixContext, deep: bool) -> Option<NodeRow> {
     }
 
     if deep {
-        if let Some((cpu, memory)) = tokio::task::spawn_blocking(crate::local::container_usage)
-            .await
-            .ok()
-            .flatten()
-        {
-            row.cpu = Some(cpu);
-            row.memory = Some(memory);
+        if node.engine == crate::local::LocalEngine::Container {
+            if let Some((cpu, memory)) = tokio::task::spawn_blocking(crate::local::container_usage)
+                .await
+                .ok()
+                .flatten()
+            {
+                row.cpu = Some(cpu);
+                row.memory = Some(memory);
+            }
         }
 
         if row.is_reachable() {

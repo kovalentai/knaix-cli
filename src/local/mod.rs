@@ -33,10 +33,9 @@ pub(crate) use docker::UseDocker;
 #[cfg(all(test, unix))]
 pub(crate) use docker::UsePodman;
 use docker::{
-    active_container_runtime, container_state_with, docker, docker_available, image_present_with,
-    port_mapping, published_on_loopback_only, reachable_from_container_for,
-    resolve_container_runtime, running_image_matches_with, runtime_available, runtime_cmd,
-    runtime_streaming, LOOPBACK_HOST,
+    active_container_runtime, container_state_with, docker, image_present_with, port_mapping,
+    published_on_loopback_only, reachable_from_container_for, resolve_container_runtime,
+    running_image_matches_with, runtime_available, runtime_cmd, runtime_streaming, LOOPBACK_HOST,
 };
 pub use docker::{
     container_runtime_version, container_state, container_usage, docker_probe, log_lines,
@@ -1234,6 +1233,7 @@ pub async fn status(json: bool) -> Result<()> {
                 "engine": node.as_ref().map(|n| n.engine),
                 "containerRuntime": node.as_ref().and_then(|n| n.container_runtime),
                 "pid": node.as_ref().and_then(|n| n.pid),
+                "dataDir": node.as_ref().and_then(|n| n.data_dir.clone()),
                 "url": node.as_ref().map(|n| n.base_url()),
                 "modelUrl": node.as_ref().and_then(|n| n.model_url.clone()),
                 "model": node.as_ref().and_then(|n| n.model.clone()),
@@ -1283,6 +1283,12 @@ pub async fn status(json: bool) -> Result<()> {
             "Instance".dimmed().to_string(),
             n.instance_id.dimmed().to_string(),
         ]);
+        if let Some(dir) = &n.data_dir {
+            table.add_row(vec![
+                "Data dir".dimmed().to_string(),
+                dir.dimmed().to_string(),
+            ]);
+        }
         table.add_row(vec![
             "Image".dimmed().to_string(),
             n.image.dimmed().to_string(),
