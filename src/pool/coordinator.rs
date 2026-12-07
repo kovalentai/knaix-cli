@@ -339,6 +339,7 @@ mod tests {
             plan_version: 1,
             pairing,
             devices: vec![],
+            daemon_pid: None,
             created_at: now_unix(),
         };
         let shared = SharedCoordinator::new(state, false);

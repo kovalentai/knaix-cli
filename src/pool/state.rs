@@ -72,6 +72,9 @@ pub struct CoordinatorState {
     pub pairing: Option<PairingWindow>,
     #[serde(default)]
     pub devices: Vec<PoolDevice>,
+    /// PID of the background coordinator spawned by `knaix pool init --daemon`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
     pub created_at: u64,
 }
 
@@ -94,6 +97,10 @@ pub struct WorkerState {
 
 pub fn coordinator_state_path() -> Result<PathBuf> {
     Ok(pool_dir()?.join("coordinator.json"))
+}
+
+pub fn coordinator_log_path() -> Result<PathBuf> {
+    Ok(pool_dir()?.join("coordinator.log"))
 }
 
 pub fn coordinator_key_path() -> Result<PathBuf> {
@@ -210,6 +217,7 @@ mod tests {
                 exp: 2_000_000_000,
             }),
             devices: vec![],
+            daemon_pid: None,
             created_at: 1_760_000_000,
         };
         save_coordinator(&coord).unwrap();
