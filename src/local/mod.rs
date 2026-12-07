@@ -20,22 +20,29 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod docker;
+pub mod native;
 mod relay;
 mod setup;
 
+#[cfg(all(test, unix))]
+use docker::docker_version;
 #[cfg(test)]
 use docker::image_matches;
 #[cfg(all(test, unix))]
 pub(crate) use docker::UseDocker;
-pub use docker::{
-    container_state, container_usage, docker_probe, docker_version, log_lines, summarize_within,
-    Probe, PROBE_WAIT,
-};
+#[cfg(all(test, unix))]
+pub(crate) use docker::UsePodman;
 use docker::{
-    docker, docker_available, docker_streaming, image_present, port_mapping,
-    published_on_loopback_only, reachable_from_container, running_image_matches, HOST_GATEWAY,
-    LOOPBACK_HOST,
+    active_container_runtime, container_state_with, docker, image_present_with, port_mapping,
+    published_on_loopback_only, reachable_from_container_for, resolve_container_runtime,
+    running_image_matches_with, runtime_available, runtime_cmd, runtime_streaming, LOOPBACK_HOST,
 };
+pub use docker::{
+    container_runtime_version, container_state, container_usage, docker_probe, log_lines,
+    summarize_within, ContainerRuntime, Probe, PROBE_WAIT,
+};
+#[cfg(test)]
+use docker::{reachable_from_container, HOST_GATEWAY};
 pub use relay::{connect, connect_snapshot, disconnect, recent_container_logs};
 #[cfg(all(test, unix))]
 use relay::{connect_snapshot_inner, relay_loop};
@@ -85,6 +92,70 @@ pub struct LocalKeyRecord {
     pub scopes: Vec<String>,
 }
 
+/// Which runtime engine backs the local node (ADR 0017).
+///
+/// Native (no container runtime required) is the default for new runs; users who
+/// prefer container isolation pass `--container`, `--docker`, or `--podman`.
+/// Legacy `local.json` files without an `engine` field deserialize as `Container`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalEngine {
+    Native,
+    Container,
+}
+
+/// Container runtime choice passed to `knaix local up`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerChoice {
+    /// Auto-detect Docker or Podman (respecting `KNAIX_CONTAINER_RUNTIME`).
+    Auto,
+    /// Explicitly requested OCI runtime (`docker` or `podman`).
+    Runtime(ContainerRuntime),
+}
+
+/// Requested execution mode for `knaix local up`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    Native,
+    Container(ContainerChoice),
+}
+
+fn default_legacy_engine() -> LocalEngine {
+    LocalEngine::Container
+}
+
+/// Resolve the launch mode from `--native`, `--container[=docker|podman]`,
+/// `--docker`, and `--podman` flags. Defaults to `LaunchMode::Native` so users
+/// are never forced to install Docker or Podman.
+pub fn resolve_launch_mode(
+    native: bool,
+    container: Option<&str>,
+    docker_flag: bool,
+    podman_flag: bool,
+) -> Result<LaunchMode> {
+    if docker_flag {
+        return Ok(LaunchMode::Container(ContainerChoice::Runtime(
+            ContainerRuntime::Docker,
+        )));
+    }
+    if podman_flag {
+        return Ok(LaunchMode::Container(ContainerChoice::Runtime(
+            ContainerRuntime::Podman,
+        )));
+    }
+    if let Some(raw) = container {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed.is_empty() || trimmed == "auto" {
+            return Ok(LaunchMode::Container(ContainerChoice::Auto));
+        }
+        return Ok(LaunchMode::Container(ContainerChoice::Runtime(
+            ContainerRuntime::parse(&trimmed)?,
+        )));
+    }
+    let _ = native;
+    Ok(LaunchMode::Native)
+}
+
 /// What `local up` recorded, so later commands can find the node it started.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LocalNode {
@@ -93,6 +164,18 @@ pub struct LocalNode {
     /// restarting the node does not orphan everything already ingested.
     pub instance_id: String,
     pub image: String,
+    /// Engine running this local node (`native` or `container`).
+    #[serde(default = "default_legacy_engine")]
+    pub engine: LocalEngine,
+    /// OCI container runtime when `engine == LocalEngine::Container` (`docker` or `podman`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_runtime: Option<ContainerRuntime>,
+    /// OS process ID when running with `LocalEngine::Native`.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// On-disk PGlite data directory when running with `LocalEngine::Native`.
+    #[serde(default)]
+    pub data_dir: Option<String>,
     /// The model server the node was last started against, remembered so a
     /// later `up` does not silently drop back to the mock. Absent on state
     /// written before this was recorded, and when the mock is in use.
@@ -266,17 +349,24 @@ pub async fn up(
     mock: bool,
     generation_timeout: Option<u64>,
     pull: bool,
+    mode: LaunchMode,
 ) -> Result<()> {
-    docker_available()?;
+    let rt = match mode {
+        LaunchMode::Native => {
+            return up_native(port, model_url, model, mock, generation_timeout).await;
+        }
+        LaunchMode::Container(choice) => resolve_container_runtime(choice)?,
+    };
+    runtime_available(rt)?;
 
     // What is running under our name, if it is ours at all. `down` keeps the
     // state file so a stop does not orphan the corpus, which means the name and
     // the state together are not enough -- a container started afterwards would
     // inherit a claim it never earned, and what the claim authorises here is a
     // delete. The image `up` recorded settles it.
-    let running = container_state().as_deref() == Some("running");
+    let running = container_state_with(rt).as_deref() == Some("running");
     let ours = if running {
-        load().filter(|n| running_image_matches(&n.image))
+        load().filter(|n| running_image_matches_with(rt, &n.image))
     } else {
         None
     };
@@ -293,14 +383,16 @@ pub async fn up(
     // a named volume, and the identity is carried across below -- so close it
     // here rather than printing advice and hoping it is read.
     let exposed = ours.is_some()
-        && !published_on_loopback_only(&docker(&["port", CONTAINER, "8080"]).unwrap_or_default());
+        && !published_on_loopback_only(
+            &runtime_cmd(rt, &["port", CONTAINER, "8080"]).unwrap_or_default(),
+        );
     if exposed {
         println!(
             "{} This node was published on every network interface, so anyone on your\n  network could read and change its knowledge base without a credential.\n  Restarting it on {} now. Your documents are kept.",
             "Warning:".yellow(),
             LOOPBACK_HOST.cyan()
         );
-        let _ = docker(&["rm", "-f", CONTAINER]);
+        let _ = runtime_cmd(rt, &["rm", "-f", CONTAINER]);
     }
 
     if let (Some(node), false) = (&ours, exposed) {
@@ -339,14 +431,14 @@ pub async fn up(
     let tag = image();
     // Pull only when asked or when the image is not already here, so a normal
     // start stays offline once the image has been fetched once.
-    if pull || !image_present(&tag) {
+    if pull || !image_present_with(rt, &tag) {
         println!(
             "{} Fetching {} (about 380 MB, once).",
             "Info:".blue(),
             tag.cyan()
         );
-        if let Err(e) = docker_streaming(&["pull", &tag]) {
-            if !image_present(&tag) {
+        if let Err(e) = runtime_streaming(rt, &["pull", &tag]) {
+            if !image_present_with(rt, &tag) {
                 return Err(anyhow!(
                     "Could not pull {}: {}\n       Set KNAIX_LOCAL_IMAGE to an image you already have if you are running a local build.",
                     tag,
@@ -362,8 +454,8 @@ pub async fn up(
     }
 
     // A stopped container still holds the name and the port.
-    if container_state().is_some() {
-        let _ = docker(&["rm", "-f", CONTAINER]);
+    if container_state_with(rt).is_some() {
+        let _ = runtime_cmd(rt, &["rm", "-f", CONTAINER]);
     }
 
     let saved = load();
@@ -479,7 +571,7 @@ pub async fn up(
     match &launch.model_url {
         // A real model, if one is being served on this machine.
         Some(url) => {
-            let (reachable, rewritten) = reachable_from_container(url);
+            let (reachable, rewritten) = reachable_from_container_for(url, rt);
             if rewritten {
                 println!(
                     "{} Model URL {} is loopback, which inside the container means the\n  container itself. Using {} so it reaches this machine.",
@@ -488,10 +580,13 @@ pub async fn up(
                     reachable.cyan()
                 );
             }
-            // Linux has no host.docker.internal; this maps it. Harmless where
-            // Docker Desktop already provides it.
-            args.push("--add-host".into());
-            args.push(format!("{}:host-gateway", HOST_GATEWAY));
+            // Linux Docker has no host.docker.internal; this maps it. Harmless
+            // where Docker Desktop already provides it. Podman maps
+            // host.containers.internal automatically without --add-host.
+            if rt.needs_add_host() {
+                args.push("--add-host".into());
+                args.push(format!("{}:host-gateway", rt.host_gateway()));
+            }
             args.push("-e".into());
             args.push(format!("LLAMA_SERVER_URL={}", reachable));
             // Servers differ on whether this matters: llama-server serves the
@@ -515,12 +610,16 @@ pub async fn up(
     args.push(tag.clone());
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    docker(&arg_refs).context("Could not start the local node")?;
+    runtime_cmd(rt, &arg_refs).context("Could not start the local node")?;
 
     let node = LocalNode {
         port: launch.port,
         instance_id,
         image: tag,
+        engine: LocalEngine::Container,
+        container_runtime: Some(rt),
+        pid: None,
+        data_dir: None,
         model_url: launch.model_url.clone(),
         model: launch.model.clone(),
         remote_id: prev_remote_id,
@@ -786,12 +885,26 @@ async fn wait_until_ready(node: &LocalNode) -> Result<()> {
                 return Ok(());
             }
         }
-        // A container that has already exited will never become ready, and its
-        // logs say why; waiting out the timeout would only bury them.
-        if container_state().as_deref() != Some("running") {
-            println!();
-            let logs = docker(&["logs", "--tail", "20", CONTAINER]).unwrap_or_default();
-            return Err(anyhow!("The local node stopped while starting:\n{}", logs));
+        // A process or container that has already exited will never become
+        // ready, and its logs say why; waiting out the timeout would bury them.
+        if node.engine == LocalEngine::Native {
+            if !native::is_native_running(node) {
+                println!();
+                let logs = native::read_native_logs(20)
+                    .map(|l| l.join("\n"))
+                    .unwrap_or_default();
+                return Err(anyhow!("The local node stopped while starting:\n{}", logs));
+            }
+        } else {
+            let rt = node
+                .container_runtime
+                .unwrap_or_else(active_container_runtime);
+            if container_state_with(rt).as_deref() != Some("running") {
+                println!();
+                let logs =
+                    runtime_cmd(rt, &["logs", "--tail", "20", CONTAINER]).unwrap_or_default();
+                return Err(anyhow!("The local node stopped while starting:\n{}", logs));
+            }
         }
         print!(".");
         let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -799,7 +912,16 @@ async fn wait_until_ready(node: &LocalNode) -> Result<()> {
     }
 
     println!();
-    let logs = docker(&["logs", "--tail", "20", CONTAINER]).unwrap_or_default();
+    let logs = if node.engine == LocalEngine::Native {
+        native::read_native_logs(20)
+            .map(|l| l.join("\n"))
+            .unwrap_or_default()
+    } else {
+        let rt = node
+            .container_runtime
+            .unwrap_or_else(active_container_runtime);
+        runtime_cmd(rt, &["logs", "--tail", "20", CONTAINER]).unwrap_or_default()
+    };
     Err(anyhow!(
         "The local node did not become ready in time. Recent logs:\n{}",
         logs
@@ -811,15 +933,128 @@ async fn wait_until_ready(node: &LocalNode) -> Result<()> {
 /// leaves the node stopped; reset is the friendlier front door for "clear what
 /// I ingested and let me start over", which is exactly what someone hits after
 /// testing against a corpus they no longer want in their answers.
+/// Start the local node natively without Docker (ADR 0017).
+async fn up_native(
+    port: Option<u16>,
+    model_url: Option<String>,
+    model: Option<String>,
+    mock: bool,
+    generation_timeout: Option<u64>,
+) -> Result<()> {
+    let saved = load();
+    if let Some(existing) = saved.as_ref().filter(|n| native::is_native_running(n)) {
+        if mock || model_url.is_some() || model.is_some() {
+            println!(
+                "{} Local native node already running on {}. Model flags only apply at startup, so it keeps its current answer source.\n  Run {} then {} to apply this.",
+                "Warning:".yellow(),
+                existing.base_url().cyan(),
+                crate::brand::cmd("local down"),
+                crate::brand::cmd("local up")
+            );
+        } else {
+            println!(
+                "{} Local native node already running on {}.",
+                "Info:".blue(),
+                existing.base_url().cyan()
+            );
+        }
+        if let DefaultOutcome::JustSet = make_local_default_if_unset() {
+            println!(
+                "  {} Set as your default node, so you can drop {}.",
+                "✓".green(),
+                "-n local".cyan()
+            );
+        }
+        return Ok(());
+    }
+
+    let layout = native::discover_runtime()?;
+    let data_path = native::data_dir()?;
+    let launch = resolve_launch(
+        saved.as_ref(),
+        port,
+        model_url,
+        model,
+        mock,
+        generation_timeout,
+    );
+
+    let instance_id = saved
+        .as_ref()
+        .map(|n| n.instance_id.clone())
+        .unwrap_or_else(new_instance_id);
+    let prev_remote_id = saved.as_ref().and_then(|n| n.remote_id.clone());
+    let prev_relay_pid = saved.as_ref().and_then(|n| n.relay_pid);
+    let prev_api_keys = saved
+        .as_ref()
+        .map(|n| n.api_keys.clone())
+        .unwrap_or_default();
+
+    let timeout_ms =
+        generation_timeout_ms(launch.model_url.as_deref(), launch.generation_timeout_secs)
+            .unwrap_or(DEFAULT_GENERATION_TIMEOUT_SECS * 1000);
+
+    let pid = native::spawn_native(
+        &layout,
+        launch.port,
+        &instance_id,
+        &data_path,
+        launch.model_url.as_deref(),
+        launch.model.as_deref(),
+        timeout_ms,
+    )?;
+
+    let node = LocalNode {
+        port: launch.port,
+        instance_id,
+        image: "native".to_string(),
+        engine: LocalEngine::Native,
+        container_runtime: None,
+        pid: Some(pid),
+        data_dir: Some(data_path.to_string_lossy().into_owned()),
+        model_url: launch.model_url.clone(),
+        model: launch.model.clone(),
+        remote_id: prev_remote_id,
+        relay_pid: prev_relay_pid,
+        generation_timeout_secs: launch.generation_timeout_secs,
+        api_keys: prev_api_keys,
+    };
+    save(&node)?;
+
+    wait_until_ready(&node).await?;
+    warm_up(&node).await;
+
+    println!(
+        "\n{} Local native node ready on {} (no container runtime required).",
+        "✓".green(),
+        node.base_url().cyan()
+    );
+    if let DefaultOutcome::JustSet = make_local_default_if_unset() {
+        println!(
+            "  {} Set as your default node, so you can drop {}.",
+            "✓".green(),
+            "-n local".cyan()
+        );
+    }
+    Ok(())
+}
+
 pub async fn reset(yes: bool) -> Result<()> {
     use dialoguer::{theme::ColorfulTheme, Confirm};
     use std::io::IsTerminal;
 
-    docker_available()?;
-
-    // The corpus is what the user wants gone, not the server they picked to
-    // answer with, so the model choice is read now and carried through.
     let saved = load();
+    let engine = saved
+        .as_ref()
+        .map(|n| n.engine)
+        .unwrap_or(LocalEngine::Native);
+    let container_rt = saved
+        .as_ref()
+        .and_then(|n| n.container_runtime)
+        .unwrap_or_else(active_container_runtime);
+    if engine == LocalEngine::Container {
+        runtime_available(container_rt)?;
+    }
 
     if !yes {
         if !std::io::stdin().is_terminal() {
@@ -839,42 +1074,83 @@ pub async fn reset(yes: bool) -> Result<()> {
         }
     }
 
-    // The running container holds the volume open; remove it so the store can
-    // be deleted, then let up() recreate an empty one.
-    if container_state().is_some() {
-        docker(&["rm", "-f", CONTAINER]).context("Could not stop the node")?;
-    }
-    match docker(&["volume", "rm", VOLUME]) {
-        Ok(_) => println!("{} Local store deleted.", "✓".green()),
-        // A node that was never started has no volume yet, which is already the
-        // empty state reset is trying to reach.
-        Err(e) if e.to_string().contains("No such volume") => {}
-        Err(e) => return Err(anyhow!("Could not delete the local store: {}", e)),
+    if engine == LocalEngine::Native {
+        if let Some(pid) = saved.as_ref().and_then(|n| n.pid) {
+            native::stop_native_pid(pid);
+        }
+        native::purge_native_data(saved.as_ref())?;
+        println!("{} Local store deleted.", "✓".green());
+    } else {
+        if container_state_with(container_rt).is_some() {
+            runtime_cmd(container_rt, &["rm", "-f", CONTAINER])
+                .context("Could not stop the node")?;
+        }
+        match runtime_cmd(container_rt, &["volume", "rm", VOLUME]) {
+            Ok(_) => println!("{} Local store deleted.", "✓".green()),
+            Err(e)
+                if e.to_string().contains("No such volume")
+                    || e.to_string().contains("no such volume") => {}
+            Err(e) => return Err(anyhow!("Could not delete the local store: {}", e)),
+        }
     }
 
     let (model_url, model) = saved
         .map(|n| (n.model_url, n.model))
         .unwrap_or((None, None));
     let mock = model_url.is_none();
-    // Start again, so reset leaves a running, empty node rather than a stopped
-    // one the user then has to bring up by hand.
-    up(None, model_url, model, mock, None, false).await
+    let mode = match engine {
+        LocalEngine::Native => LaunchMode::Native,
+        LocalEngine::Container => LaunchMode::Container(ContainerChoice::Runtime(container_rt)),
+    };
+    up(None, model_url, model, mock, None, false, mode).await
 }
 
 pub fn down(purge: bool) -> Result<()> {
-    docker_available()?;
+    let saved = load();
+    if saved
+        .as_ref()
+        .is_some_and(|n| n.engine == LocalEngine::Native)
+    {
+        let stopped = saved
+            .as_ref()
+            .and_then(|n| n.pid)
+            .is_some_and(native::stop_native_pid);
+        if stopped {
+            println!("{} Local native node stopped.", "✓".green());
+        } else {
+            println!("{} No local native node is running.", "Info:".blue());
+        }
+        if purge {
+            native::purge_native_data(saved.as_ref())?;
+            println!("{} Local store deleted.", "✓".green());
+            clear_state();
+        } else if let Some(dir) = saved.as_ref().and_then(|n| n.data_dir.as_deref()) {
+            println!(
+                "  Its store is kept at {}; {} to delete it.",
+                dir.cyan(),
+                crate::brand::cmd("local down --purge")
+            );
+        }
+        return Ok(());
+    }
 
-    if container_state().is_none() {
+    let rt = saved
+        .as_ref()
+        .and_then(|n| n.container_runtime)
+        .unwrap_or_else(active_container_runtime);
+    runtime_available(rt)?;
+
+    if container_state_with(rt).is_none() {
         println!("{} No local node is running.", "Info:".blue());
     } else {
-        docker(&["rm", "-f", CONTAINER]).context("Could not stop the node")?;
+        runtime_cmd(rt, &["rm", "-f", CONTAINER]).context("Could not stop the node")?;
         println!("{} Local node stopped.", "✓".green());
     }
 
     if purge {
         // Only on request: the volume is the corpus, and losing it to a stop
         // command would be the expensive kind of surprise.
-        match docker(&["volume", "rm", VOLUME]) {
+        match runtime_cmd(rt, &["volume", "rm", VOLUME]) {
             Ok(_) => println!("{} Local store deleted.", "✓".green()),
             Err(e) => println!(
                 "{} Could not delete the local store: {}",
@@ -900,16 +1176,41 @@ pub struct LocalSummary {
     pub url: Option<String>,
 }
 
-/// Never fails: a machine without docker simply has no local node.
+/// Never fails: a machine without docker simply checks native state.
 pub fn summarize() -> LocalSummary {
+    let node = load();
+    if let Some(n) = &node {
+        if n.engine == LocalEngine::Native {
+            let state = if native::is_native_running(n) {
+                "running".to_string()
+            } else {
+                "stopped".to_string()
+            };
+            return LocalSummary {
+                state,
+                url: Some(n.base_url()),
+            };
+        }
+    }
     let state = container_state().unwrap_or_else(|| "none".to_string());
-    let url = load().map(|n| n.base_url());
+    let url = node.map(|n| n.base_url());
     LocalSummary { state, url }
 }
 
 pub async fn status(json: bool) -> Result<()> {
     let node = load();
-    let state = container_state();
+    let is_native = node
+        .as_ref()
+        .is_some_and(|n| n.engine == LocalEngine::Native);
+    let state = if is_native {
+        Some(if node.as_ref().is_some_and(native::is_native_running) {
+            "running".to_string()
+        } else {
+            "stopped".to_string()
+        })
+    } else {
+        container_state()
+    };
     let running = state.as_deref() == Some("running");
 
     let healthy = match (&node, running) {
@@ -929,6 +1230,10 @@ pub async fn status(json: bool) -> Result<()> {
                 "running": running,
                 "healthy": healthy,
                 "state": state,
+                "engine": node.as_ref().map(|n| n.engine),
+                "containerRuntime": node.as_ref().and_then(|n| n.container_runtime),
+                "pid": node.as_ref().and_then(|n| n.pid),
+                "dataDir": node.as_ref().and_then(|n| n.data_dir.clone()),
                 "url": node.as_ref().map(|n| n.base_url()),
                 "modelUrl": node.as_ref().and_then(|n| n.model_url.clone()),
                 "model": node.as_ref().and_then(|n| n.model.clone()),
@@ -958,6 +1263,19 @@ pub async fn status(json: bool) -> Result<()> {
     ]);
     if let Some(n) = &node {
         table.add_row(vec![
+            "Engine".dimmed().to_string(),
+            match n.engine {
+                LocalEngine::Native => match n.pid {
+                    Some(pid) => format!("native (pid {pid})"),
+                    None => "native".to_string(),
+                },
+                LocalEngine::Container => {
+                    let rt = n.container_runtime.unwrap_or(ContainerRuntime::Docker);
+                    format!("container ({})", rt.binary())
+                }
+            },
+        ]);
+        table.add_row(vec![
             "URL".dimmed().to_string(),
             n.base_url().cyan().to_string(),
         ]);
@@ -965,6 +1283,12 @@ pub async fn status(json: bool) -> Result<()> {
             "Instance".dimmed().to_string(),
             n.instance_id.dimmed().to_string(),
         ]);
+        if let Some(dir) = &n.data_dir {
+            table.add_row(vec![
+                "Data dir".dimmed().to_string(),
+                dir.dimmed().to_string(),
+            ]);
+        }
         table.add_row(vec![
             "Image".dimmed().to_string(),
             n.image.dimmed().to_string(),
@@ -995,15 +1319,29 @@ pub async fn status(json: bool) -> Result<()> {
 }
 
 pub fn logs(lines: usize, json: bool) -> Result<()> {
-    docker_available()?;
-    if container_state().is_none() {
+    if load().is_some_and(|n| n.engine == LocalEngine::Native) {
+        let out_lines = native::read_native_logs(lines)?;
+        if json {
+            let v = serde_json::json!({ "lines": out_lines });
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        } else {
+            println!("{}", out_lines.join("\n"));
+        }
+        return Ok(());
+    }
+
+    let rt = load()
+        .and_then(|n| n.container_runtime)
+        .unwrap_or_else(active_container_runtime);
+    runtime_available(rt)?;
+    if container_state_with(rt).is_none() {
         return Err(anyhow!(
             "No local node exists. Start one with 'knaix local up'."
         ));
     }
     let n = lines.to_string();
-    let out =
-        docker(&["logs", "--tail", &n, CONTAINER]).context("Could not read the node's logs")?;
+    let out = runtime_cmd(rt, &["logs", "--tail", &n, CONTAINER])
+        .context("Could not read the node's logs")?;
     if json {
         let v = serde_json::json!({ "lines": out.lines().collect::<Vec<_>>() });
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -1253,6 +1591,10 @@ mod tests {
             port,
             instance_id: "x".into(),
             image: "img".into(),
+            engine: LocalEngine::Container,
+            container_runtime: None,
+            pid: None,
+            data_dir: None,
             model_url: url.map(String::from),
             model: model.map(String::from),
             remote_id: None,
@@ -2083,6 +2425,79 @@ esac"#,
             let ask = script(vec![Pick(Some(1)), Confirm(true)]);
             choose(&ask, load(), Vec::new()).await.unwrap();
             assert_eq!(ask.prompts().len(), 2, "{:?}", ask.prompts());
+        }
+
+        #[test]
+        fn resolve_launch_mode_and_container_runtime_helpers() {
+            assert_eq!(
+                resolve_launch_mode(false, None, false, false).unwrap(),
+                LaunchMode::Native
+            );
+            assert_eq!(
+                resolve_launch_mode(true, None, false, false).unwrap(),
+                LaunchMode::Native
+            );
+            assert_eq!(
+                resolve_launch_mode(false, Some("auto"), false, false).unwrap(),
+                LaunchMode::Container(ContainerChoice::Auto)
+            );
+            assert_eq!(
+                resolve_launch_mode(false, Some("docker"), false, false).unwrap(),
+                LaunchMode::Container(ContainerChoice::Runtime(ContainerRuntime::Docker))
+            );
+            assert_eq!(
+                resolve_launch_mode(false, Some("podman"), false, false).unwrap(),
+                LaunchMode::Container(ContainerChoice::Runtime(ContainerRuntime::Podman))
+            );
+            assert_eq!(
+                resolve_launch_mode(false, None, true, false).unwrap(),
+                LaunchMode::Container(ContainerChoice::Runtime(ContainerRuntime::Docker))
+            );
+            assert_eq!(
+                resolve_launch_mode(false, None, false, true).unwrap(),
+                LaunchMode::Container(ContainerChoice::Runtime(ContainerRuntime::Podman))
+            );
+            assert!(resolve_launch_mode(false, Some("nerdctl"), false, false).is_err());
+
+            assert_eq!(ContainerRuntime::Docker.binary(), "docker");
+            assert_eq!(ContainerRuntime::Podman.binary(), "podman");
+            assert_eq!(ContainerRuntime::Docker.label(), "Docker");
+            assert_eq!(ContainerRuntime::Podman.label(), "Podman");
+            assert!(ContainerRuntime::Docker.needs_add_host());
+            assert!(!ContainerRuntime::Podman.needs_add_host());
+            assert_eq!(
+                reachable_from_container_for("http://127.0.0.1:11434", ContainerRuntime::Podman),
+                ("http://host.containers.internal:11434/".to_string(), true)
+            );
+            assert_eq!(
+                reachable_from_container_for("http://127.0.0.1:11434", ContainerRuntime::Docker),
+                ("http://host.docker.internal:11434/".to_string(), true)
+            );
+        }
+
+        #[test]
+        fn podman_auto_detection_and_doctor_version_probe() {
+            let home = ScratchHome::new();
+            let podman_bin = fake_tool(
+                &home.0,
+                "podman",
+                r#"case "$1" in
+  --version) echo "podman version 5.2.0" ;;
+  info) echo "5.2.0" ;;
+  inspect) echo "running" ;;
+esac"#,
+            );
+            let _podman = UsePodman::new(&podman_bin);
+
+            // Docker is absent in unit tests by default, so auto-detect picks Podman.
+            assert_eq!(
+                resolve_container_runtime(ContainerChoice::Auto).unwrap(),
+                ContainerRuntime::Podman
+            );
+            let (rt, probe) = container_runtime_version(Duration::from_secs(5));
+            assert_eq!(rt, ContainerRuntime::Podman);
+            assert_eq!(probe, Probe::Answered("5.2.0".to_string()));
+            assert_eq!(summarize_within(Duration::from_secs(5)).state, "running");
         }
     }
 }

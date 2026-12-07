@@ -287,6 +287,10 @@ pub(super) fn remember_choice(
         port: DEFAULT_PORT,
         instance_id: new_instance_id(),
         image: image(),
+        engine: LocalEngine::Native,
+        container_runtime: None,
+        pid: None,
+        data_dir: None,
         model_url: None,
         model: None,
         remote_id: None,
@@ -305,7 +309,13 @@ pub(super) fn remember_choice(
 /// one looks broken); a stopped or never-started node is offered a start, so
 /// `knaix local setup` can stand the whole thing up in one command.
 pub(super) async fn offer_start_or_restart(ask: &dyn Ask, node: &LocalNode) -> Result<()> {
-    let running = container_state().as_deref() == Some("running");
+    let container_rt = node
+        .container_runtime
+        .unwrap_or_else(active_container_runtime);
+    let running = match node.engine {
+        LocalEngine::Native => native::is_native_running(node),
+        LocalEngine::Container => container_state_with(container_rt).as_deref() == Some("running"),
+    };
     let prompt = if running {
         "The node is running with the previous choice. Restart it now?"
     } else {
@@ -325,11 +335,25 @@ pub(super) async fn offer_start_or_restart(ask: &dyn Ask, node: &LocalNode) -> R
     // A running node holds the name and port; free them first. up() starts a
     // stopped or absent one on its own.
     if running {
-        docker(&["rm", "-f", CONTAINER]).context("Could not stop the node")?;
+        match node.engine {
+            LocalEngine::Native => {
+                if let Some(pid) = node.pid {
+                    native::stop_native_pid(pid);
+                }
+            }
+            LocalEngine::Container => {
+                runtime_cmd(container_rt, &["rm", "-f", CONTAINER])
+                    .context("Could not stop the node")?;
+            }
+        }
     }
     // The choice is passed explicitly, not left to memory: it silences the
     // "from last time" line, and mock=true when the mock was just chosen
     // silences the hint that suggests undoing what the user did.
+    let mode = match node.engine {
+        LocalEngine::Native => LaunchMode::Native,
+        LocalEngine::Container => LaunchMode::Container(ContainerChoice::Runtime(container_rt)),
+    };
     up(
         None,
         node.model_url.clone(),
@@ -338,6 +362,7 @@ pub(super) async fn offer_start_or_restart(ask: &dyn Ask, node: &LocalNode) -> R
         // Left to memory: setup chooses a model, not how long to wait for it.
         None,
         false,
+        mode,
     )
     .await?;
 

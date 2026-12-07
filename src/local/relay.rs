@@ -18,9 +18,20 @@ pub async fn connect(daemon: bool, worker: bool) -> Result<()> {
         return relay_loop(&ctx, &node, &client_id, RELAY_EVERY, std::future::pending()).await;
     }
 
-    docker_available()?;
-    let node = load().ok_or_else(|| anyhow!("No local node. Start one with 'knaix local up'."))?;
-    if container_state().as_deref() != Some("running") {
+    let node = load()
+        .ok_or_else(|| anyhow!("No local node. Start one with 'knaix local up'."))
+        .coded(Code::Precondition)?;
+    let running = match node.engine {
+        LocalEngine::Native => native::is_native_running(&node),
+        LocalEngine::Container => {
+            let rt = node
+                .container_runtime
+                .unwrap_or_else(active_container_runtime);
+            runtime_available(rt)?;
+            container_state_with(rt).as_deref() == Some("running")
+        }
+    };
+    if !running {
         return Err(anyhow!(
             "The local node is not running. Start it with 'knaix local up'."
         ));
@@ -118,7 +129,16 @@ pub(super) async fn connect_snapshot_inner(ctx: &crate::nodes::KnaixContext) {
         Some(n) => n,
         None => return,
     };
-    if docker_available().is_err() || container_state().as_deref() != Some("running") {
+    let running = match node.engine {
+        LocalEngine::Native => native::is_native_running(&node),
+        LocalEngine::Container => {
+            let rt = node
+                .container_runtime
+                .unwrap_or_else(active_container_runtime);
+            runtime_available(rt).is_ok() && container_state_with(rt).as_deref() == Some("running")
+        }
+    };
+    if !running {
         return;
     }
     // Signed out, `register` refuses before it sends anything.
@@ -206,7 +226,7 @@ pub(super) async fn relay_loop(
     let mut since: Option<u64> = None;
     loop {
         let sample = gather_sample(ctx, node).await;
-        let logs = new_log_lines(&mut since);
+        let logs = new_log_lines(node, &mut since);
         if let Err(e) = push_telemetry(ctx, client_id, sample, logs).await {
             eprintln!("{} {}", "Warning:".yellow(), e);
         }
@@ -217,13 +237,22 @@ pub(super) async fn relay_loop(
     }
 }
 
-/// Container log lines written since the last call, so the same lines are not
+/// Local node log lines written since the last call, so the same lines are not
 /// relayed over and over. Seeds with a recent tail on the first call.
-pub(super) fn new_log_lines(since: &mut Option<u64>) -> Vec<String> {
+pub(super) fn new_log_lines(node: &LocalNode, since: &mut Option<u64>) -> Vec<String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    if node.engine == LocalEngine::Native {
+        let lines = if since.is_none() {
+            native::read_native_logs(30).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        *since = Some(now);
+        return lines;
+    }
     let out = match *since {
         None => docker(&["logs", "--tail", "30", CONTAINER]),
         Some(ts) => docker(&["logs", "--since", &ts.to_string(), CONTAINER]),
@@ -242,7 +271,11 @@ pub(super) async fn gather_sample(
     let started = std::time::Instant::now();
     let healthy = matches!(ctx.client.get(&url).send().await, Ok(r) if r.status().is_success());
     let latency_ms = started.elapsed().as_millis() as u64;
-    let (cpu, mem, mem_used) = docker_stats();
+    let (cpu, mem, mem_used) = if node.engine == LocalEngine::Native {
+        (None, None, None)
+    } else {
+        docker_stats()
+    };
     serde_json::json!({
         "healthy": healthy,
         "latencyMs": latency_ms,
@@ -295,12 +328,14 @@ pub(super) fn parse_size(s: &str) -> Option<u64> {
     Some((n * mult) as u64)
 }
 
-/// Recent container log lines (stdout), oldest first.
-/// Recent container log lines, for a diagnostic report.
+/// Recent local node log lines, for a diagnostic report.
 ///
 /// Bounded like the other probes: a wedged daemon must not hang the command
 /// that is trying to describe the wedged daemon.
 pub fn recent_container_logs(n: usize) -> Vec<String> {
+    if load().is_some_and(|node| node.engine == LocalEngine::Native) {
+        return native::read_native_logs(n).unwrap_or_default();
+    }
     match docker_probe(&["logs", "--tail", &n.to_string(), CONTAINER], PROBE_WAIT) {
         Probe::Answered(out) => out.lines().map(|l| l.to_string()).collect(),
         _ => Vec::new(),
@@ -308,6 +343,9 @@ pub fn recent_container_logs(n: usize) -> Vec<String> {
 }
 
 pub(super) fn recent_log_lines(n: usize) -> Vec<String> {
+    if load().is_some_and(|node| node.engine == LocalEngine::Native) {
+        return native::read_native_logs(n).unwrap_or_default();
+    }
     docker(&["logs", "--tail", &n.to_string(), CONTAINER])
         .map(|out| out.lines().map(|l| l.to_string()).collect())
         .unwrap_or_default()

@@ -471,6 +471,7 @@ enum Commands {
     ///
     /// Session commands:
     ///   /help              Show the commands
+    ///   /search <query>    Search the knowledge base without generating an answer
     ///   /source <n>        Print passage [n] from the last answer in full
     ///   /brief /normal /detailed
     ///                      How much detail answers carry
@@ -782,7 +783,7 @@ enum ContextAction {
 
 #[derive(Subcommand)]
 enum LocalAction {
-    /// Start the local node (pulls the image the first time)
+    /// Start the local node (native by default; or --docker / --podman / --container)
     Up {
         /// Host port to publish the node on
         #[clap(long)]
@@ -811,9 +812,31 @@ enum LocalAction {
         #[clap(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
         generation_timeout: Option<u64>,
 
-        /// Re-pull the image even if it is already present
+        /// Re-pull the image even if it is already present (container engine only)
         #[clap(long)]
         pull: bool,
+
+        /// Run the local node natively without Docker or Podman (default)
+        #[clap(long, conflicts_with_all = ["container", "docker", "podman"])]
+        native: bool,
+
+        /// Run inside a container; auto-detects docker or podman, or accepts docker|podman
+        #[clap(
+            long,
+            value_name = "RUNTIME",
+            num_args = 0..=1,
+            default_missing_value = "auto",
+            conflicts_with_all = ["native", "docker", "podman"]
+        )]
+        container: Option<String>,
+
+        /// Run inside a Docker container (shorthand for --container=docker)
+        #[clap(long, conflicts_with_all = ["native", "container", "podman"])]
+        docker: bool,
+
+        /// Run inside a Podman container (shorthand for --container=podman)
+        #[clap(long, conflicts_with_all = ["native", "container", "docker"])]
+        podman: bool,
     },
 
     /// Pick the model that answers, and start the node if it is not running
@@ -836,7 +859,7 @@ enum LocalAction {
     /// Show whether the local node is running and healthy
     Status,
 
-    /// Show the local node's container logs
+    /// Show the local node's logs
     Logs {
         /// Number of lines to show
         #[clap(short, long, default_value = "50")]
@@ -1800,7 +1823,15 @@ async fn run() -> Result<()> {
                 mock,
                 generation_timeout,
                 pull,
-            } => local::up(port, model_url, model, mock, generation_timeout, pull).await?,
+                native,
+                container,
+                docker,
+                podman,
+            } => {
+                let mode =
+                    local::resolve_launch_mode(native, container.as_deref(), docker, podman)?;
+                local::up(port, model_url, model, mock, generation_timeout, pull, mode).await?
+            }
             LocalAction::Setup => local::setup().await?,
             LocalAction::Reset { yes } => local::reset(yes).await?,
             LocalAction::Down { purge } => local::down(purge)?,
