@@ -315,6 +315,10 @@ enum Commands {
         #[clap(long)]
         no_replace: bool,
 
+        /// Remove documents from the node when their local files are deleted while watching
+        #[clap(long)]
+        prune: bool,
+
         /// Poll interval in seconds (default 2)
         #[clap(long, default_value_t = 2, value_name = "SECS")]
         interval: u64,
@@ -446,6 +450,10 @@ enum Commands {
         /// Skip replayed historical traces when streaming with --follow
         #[clap(long)]
         no_replay: bool,
+
+        /// Only show traces at or after this time (e.g. 5m, 2h, 1d, or 2026-12-06T20:00:00Z)
+        #[clap(long, value_name = "TIME")]
+        since: Option<String>,
     },
 
     /// Watch every node live: status, load, peers, and the selected node's logs
@@ -1481,6 +1489,7 @@ async fn run() -> Result<()> {
             allow_secrets,
             no_initial,
             no_replace,
+            prune,
             interval,
             dry_run,
         } => {
@@ -1494,6 +1503,7 @@ async fn run() -> Result<()> {
                 },
                 initial_sync: !no_initial,
                 replace: !no_replace,
+                prune,
                 interval: std::time::Duration::from_secs(interval),
                 dry_run,
             };
@@ -1749,6 +1759,7 @@ async fn run() -> Result<()> {
             action,
             limit,
             no_replay,
+            since,
         } => {
             let opts = trace::TraceOptions {
                 follow,
@@ -1756,6 +1767,7 @@ async fn run() -> Result<()> {
                 action,
                 limit,
                 no_replay,
+                since,
             };
             trace::run(&ctx, &opts).await?;
         }

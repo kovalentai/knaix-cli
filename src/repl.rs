@@ -93,12 +93,28 @@ impl Highlighter for ReplHelper {
     }
 }
 
+/// Parse `/search [--full] <query>` arguments in the REPL.
+fn parse_repl_search_args(raw: &str) -> (bool, &str) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("--full") {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return (true, rest.trim());
+        }
+    }
+    if let Some(rest) = trimmed.strip_suffix("--full") {
+        if rest.ends_with(char::is_whitespace) {
+            return (true, rest.trim());
+        }
+    }
+    (false, trimmed)
+}
+
 fn print_help() {
     println!("\n{}", "REPL commands:".bold().underline());
     let rows: &[(&str, &str)] = &[
         ("/help", "Show this help"),
         (
-            "/search <query>",
+            "/search [--full] <query>",
             "Search the node's knowledge base without generating an answer",
         ),
         (
@@ -225,9 +241,9 @@ pub async fn run(
                             continue;
                         }
                         "/search" => {
-                            let q = args.trim();
+                            let (full, q) = parse_repl_search_args(args);
                             if q.is_empty() {
-                                println!("{} Usage: /search <query>", "Error:".red());
+                                println!("{} Usage: /search [--full] <query>", "Error:".red());
                             } else {
                                 let opts = crate::nodes::SearchOptions {
                                     retrieval: options.retrieval.clone(),
@@ -235,8 +251,7 @@ pub async fn run(
                                 };
                                 match crate::nodes::search(ctx, target, q, &opts).await {
                                     Ok(res) => {
-                                        let _ =
-                                            crate::nodes::print_search_results(ctx, &res, false);
+                                        let _ = crate::nodes::print_search_results(ctx, &res, full);
                                     }
                                     Err(e) => println!("{} {}", "Error:".red(), e),
                                 }
@@ -604,5 +619,22 @@ mod tests {
 
         let off = ReplHelper::at(Level::None, "acme-node");
         assert!(!off.highlight_char("run knaix", 0, CmdKind::Other));
+    }
+
+    #[test]
+    fn repl_search_parses_optional_full_flag() {
+        assert_eq!(
+            parse_repl_search_args("refund policy"),
+            (false, "refund policy")
+        );
+        assert_eq!(
+            parse_repl_search_args("--full refund policy"),
+            (true, "refund policy")
+        );
+        assert_eq!(
+            parse_repl_search_args("refund policy --full"),
+            (true, "refund policy")
+        );
+        assert_eq!(parse_repl_search_args("--full"), (true, ""));
     }
 }
