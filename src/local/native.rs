@@ -1,0 +1,488 @@
+//! Native (Docker-free) local Node Runtime supervisor (ADR 0017).
+//!
+//! Runs `apps/agent-node` directly as a local Node.js process bound strictly to
+//! `127.0.0.1`, storing tenant PGlite data under `~/.knaix/data/local/` (`0o700`)
+//! and reading the runtime bundle from `~/.knaix/runtime/` (`0o700`), with an
+//! allowlisted child environment and optional SHA-256 manifest verification.
+
+use crate::exit::{Code, WithCode};
+use crate::fs_util::{create_private_dir, sha256_file};
+use crate::local::{LocalEngine, LocalNode};
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Minimum supported Node.js major version for the native local runtime.
+pub const MIN_NODE_MAJOR: u32 = 20;
+
+/// Optional SHA-256 manifest shipped inside `~/.knaix/runtime/manifest.json`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeManifest {
+    pub version: String,
+    pub files: BTreeMap<String, String>,
+}
+
+/// Resolved paths for launching a native Node Runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeRuntimeLayout {
+    pub runtime_dir: PathBuf,
+    pub entry_script: PathBuf,
+    pub node_bin: PathBuf,
+}
+
+pub fn knaix_root() -> PathBuf {
+    let mut path = crate::config::get_config_path();
+    path.pop();
+    path
+}
+
+/// Directory holding the installed native runtime bundle (`~/.knaix/runtime`).
+pub fn runtime_dir() -> PathBuf {
+    match std::env::var_os("KNAIX_NATIVE_RUNTIME_DIR") {
+        Some(raw) if !raw.is_empty() => PathBuf::from(raw),
+        _ => knaix_root().join("runtime"),
+    }
+}
+
+/// Directory holding the native node's persistent PGlite database (`~/.knaix/data/local`).
+pub fn data_dir() -> Result<PathBuf> {
+    let dir = match std::env::var_os("KNAIX_LOCAL_DATA_DIR") {
+        Some(raw) if !raw.is_empty() => PathBuf::from(raw),
+        _ => knaix_root().join("data").join("local"),
+    };
+    create_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Log file for the native runtime process (`~/.knaix/local-native.log`).
+pub fn log_path() -> PathBuf {
+    knaix_root().join("local-native.log")
+}
+
+/// Parse a `node --version` string (e.g. `v20.19.0`) and verify major >= 20.
+pub fn parse_node_major(version_output: &str) -> Result<u32> {
+    let trimmed = version_output.trim().trim_start_matches('v');
+    let major_str = trimmed.split('.').next().ok_or_else(|| {
+        anyhow!(
+            "Unrecognised Node.js version string '{}'",
+            version_output.trim()
+        )
+    })?;
+    let major: u32 = major_str.parse().map_err(|_| {
+        anyhow!(
+            "Unrecognised Node.js version string '{}'",
+            version_output.trim()
+        )
+    })?;
+    if major < MIN_NODE_MAJOR {
+        return Err(anyhow!(
+            "Native local runtime requires Node.js {} or newer (found {})",
+            MIN_NODE_MAJOR,
+            version_output.trim()
+        ));
+    }
+    Ok(major)
+}
+
+/// Verify every file listed in `runtime_dir/manifest.json` matches its pinned
+/// SHA-256 checksum. Returns `Ok(Some(version))` when a manifest is present and
+/// verified, `Ok(None)` when no manifest file exists (developer checkout).
+pub fn verify_manifest(dir: &Path) -> Result<Option<String>> {
+    let manifest_path = dir.join("manifest.json");
+    if !manifest_path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read(&manifest_path).with_context(|| {
+        format!(
+            "Could not read runtime manifest at {}",
+            manifest_path.display()
+        )
+    })?;
+    let manifest: RuntimeManifest = serde_json::from_slice(&raw)
+        .with_context(|| format!("Invalid JSON in {}", manifest_path.display()))?;
+
+    for (rel, expected) in &manifest.files {
+        if rel.contains("..") || Path::new(rel).is_absolute() {
+            return Err(anyhow!(
+                "Refusing unsafe path '{}' in runtime manifest",
+                rel
+            ));
+        }
+        let target = dir.join(rel);
+        if !target.exists() {
+            return Err(anyhow!(
+                "Runtime file '{}' is missing from {}",
+                rel,
+                dir.display()
+            ));
+        }
+        let actual = sha256_file(&target)?;
+        if actual != expected.to_ascii_lowercase() {
+            return Err(anyhow!(
+                "Checksum mismatch for runtime file '{}' (expected {}, got {})",
+                rel,
+                expected,
+                actual
+            ));
+        }
+    }
+    Ok(Some(manifest.version))
+}
+
+/// Locate the native Node Runtime entry script and Node binary.
+pub fn discover_runtime() -> Result<NativeRuntimeLayout> {
+    let dir = runtime_dir();
+    let entry = [dir.join("dist").join("server.js"), dir.join("server.js")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            anyhow!(
+                "No native Node Runtime found at {}.\n\
+                 Install the runtime bundle into {} (or set KNAIX_NATIVE_RUNTIME_DIR), \
+                 or run 'knaix local up --container' (or --docker / --podman) to use a container instead.",
+                dir.display(),
+                dir.display()
+            )
+        })
+        .coded(Code::Precondition)?;
+
+    verify_manifest(&dir)?;
+
+    let node_bin = resolve_node_binary(&dir)?;
+    Ok(NativeRuntimeLayout {
+        runtime_dir: dir,
+        entry_script: entry,
+        node_bin,
+    })
+}
+
+fn resolve_node_binary(dir: &Path) -> Result<PathBuf> {
+    if let Some(custom) = std::env::var_os("KNAIX_NODE_BIN") {
+        if !custom.is_empty() {
+            let p = PathBuf::from(custom);
+            verify_node_binary(&p)?;
+            return Ok(p);
+        }
+    }
+    let bundled = dir
+        .join("bin")
+        .join(if cfg!(windows) { "node.exe" } else { "node" });
+    if bundled.is_file() {
+        verify_node_binary(&bundled)?;
+        return Ok(bundled);
+    }
+    let system = PathBuf::from("node");
+    verify_node_binary(&system)?;
+    Ok(system)
+}
+
+fn verify_node_binary(bin: &Path) -> Result<()> {
+    let out = Command::new(bin)
+        .arg("--version")
+        .output()
+        .with_context(|| {
+            format!(
+                "Could not execute Node.js at '{}'. Install Node.js 20+ or pass --container (--docker / --podman) to use a container.",
+                bin.display()
+            )
+        })
+        .coded(Code::Precondition)?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "Node.js at '{}' exited with status {}",
+            bin.display(),
+            out.status
+        ))
+        .coded(Code::Precondition);
+    }
+    let ver = String::from_utf8_lossy(&out.stdout);
+    parse_node_major(&ver).coded(Code::Precondition)?;
+    Ok(())
+}
+
+/// Build the strict allowlisted environment for the native Node Runtime process.
+/// Deliberately drops ambient cloud credentials, SSH vars, and Knaix tokens.
+pub fn build_native_env(
+    port: u16,
+    instance_id: &str,
+    data_path: &Path,
+    model_url: Option<&str>,
+    model: Option<&str>,
+    generation_timeout_ms: u64,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("NODE_ENV".into(), "production".into()),
+        ("PORT".into(), port.to_string()),
+        // Fail-closed loopback binding per ADR 0017.
+        ("BIND_HOST".into(), "127.0.0.1".into()),
+        ("A2A_AUTH_DISABLED".into(), "true".into()),
+        ("KB_INSTANCE_ID".into(), instance_id.to_string()),
+        ("DATA_DIR".into(), data_path.to_string_lossy().into_owned()),
+        ("NODE_NAME".into(), "local".into()),
+        ("TIER".into(), "Community".into()),
+        (
+            "GENERATION_TIMEOUT_MS".into(),
+            generation_timeout_ms.to_string(),
+        ),
+        (
+            "GENERATION_MAX_TOKENS".into(),
+            crate::nodes::MAX_ANSWER_TOKENS.to_string(),
+        ),
+    ];
+
+    for passthrough in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "SYSTEMROOT",
+        "TEMP",
+    ] {
+        if let Ok(val) = std::env::var(passthrough) {
+            env.push((passthrough.into(), val));
+        }
+    }
+
+    match model_url {
+        Some(url) => {
+            env.push(("LLAMA_SERVER_URL".into(), url.to_string()));
+            if let Some(m) = model {
+                env.push(("LLAMA_MODEL_ID".into(), m.to_string()));
+            }
+        }
+        None => {
+            env.push(("GENERATION_PROVIDER".into(), "mock".into()));
+        }
+    }
+
+    env
+}
+
+/// Spawn the native Node Runtime detached with stdout/stderr logged to
+/// `~/.knaix/local-native.log`, returning its OS process ID.
+pub fn spawn_native(
+    layout: &NativeRuntimeLayout,
+    port: u16,
+    instance_id: &str,
+    data_path: &Path,
+    model_url: Option<&str>,
+    model: Option<&str>,
+    generation_timeout_ms: u64,
+) -> Result<u32> {
+    let log_file_path = log_path();
+    if let Some(parent) = log_file_path.parent() {
+        create_private_dir(parent)?;
+    }
+    let stdout_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file_path)
+        .with_context(|| {
+            format!(
+                "Could not open native runtime log {}",
+                log_file_path.display()
+            )
+        })?;
+    let stderr_file = stdout_file.try_clone()?;
+
+    let env = build_native_env(
+        port,
+        instance_id,
+        data_path,
+        model_url,
+        model,
+        generation_timeout_ms,
+    );
+
+    let mut cmd = Command::new(&layout.node_bin);
+    cmd.arg(&layout.entry_script)
+        .current_dir(&layout.runtime_dir)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+
+    let child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to launch native Node Runtime ({} {})",
+            layout.node_bin.display(),
+            layout.entry_script.display()
+        )
+    })?;
+    Ok(child.id())
+}
+
+/// Whether a recorded native local node PID is still alive.
+pub fn is_native_running(node: &LocalNode) -> bool {
+    if node.engine != LocalEngine::Native {
+        return false;
+    }
+    match node.pid {
+        Some(pid) => crate::device::runner::alive(pid),
+        None => false,
+    }
+}
+
+/// Stop a running native local node process cleanly.
+#[cfg(unix)]
+pub fn stop_native_pid(pid: u32) -> bool {
+    if !crate::device::runner::alive(pid) {
+        return false;
+    }
+    if let Ok(raw) = libc::pid_t::try_from(pid) {
+        if raw > 0 {
+            unsafe {
+                libc::kill(raw, libc::SIGTERM);
+            }
+            for _ in 0..40 {
+                if !crate::device::runner::alive(pid) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            unsafe {
+                libc::kill(raw, libc::SIGKILL);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+pub fn stop_native_pid(_pid: u32) -> bool {
+    false
+}
+
+/// Tail the last `lines` lines of `~/.knaix/local-native.log`.
+pub fn read_native_logs(lines: usize) -> Result<Vec<String>> {
+    let path = log_path();
+    if !path.exists() {
+        return Err(anyhow!(
+            "No native local node logs found at {}. Start one with 'knaix local up'.",
+            path.display()
+        ));
+    }
+    let content = fs::read_to_string(&path)
+        .with_context(|| format!("Could not read native logs at {}", path.display()))?;
+    let all: Vec<String> = content.lines().map(str::to_string).collect();
+    let start = all.len().saturating_sub(lines);
+    Ok(all[start..].to_vec())
+}
+
+/// Delete the native local data directory and log file on `--purge`.
+pub fn purge_native_data(node: Option<&LocalNode>) -> Result<()> {
+    let target = match node.and_then(|n| n.data_dir.as_ref()) {
+        Some(p) => PathBuf::from(p),
+        None => knaix_root().join("data").join("local"),
+    };
+    if target.exists() {
+        fs::remove_dir_all(&target)
+            .with_context(|| format!("Could not delete native store at {}", target.display()))?;
+    }
+    let log = log_path();
+    if log.exists() {
+        let _ = fs::remove_file(log);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_node_major_enforces_node_20_floor() {
+        assert_eq!(parse_node_major("v20.19.0\n").unwrap(), 20);
+        assert_eq!(parse_node_major("v22.4.1").unwrap(), 22);
+        assert!(parse_node_major("v18.20.0").is_err());
+        assert!(parse_node_major("not-a-version").is_err());
+        assert!(parse_node_major("").is_err());
+    }
+
+    #[test]
+    fn verify_manifest_accepts_valid_checksums_and_refuses_tampering_or_traversal() {
+        let dir =
+            std::env::temp_dir().join(format!("knaix-native-manifest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        fs::write(dir.join("dist/server.js"), b"console.log('ok');").unwrap();
+
+        // No manifest -> dev checkout allowed.
+        assert_eq!(verify_manifest(&dir).unwrap(), None);
+
+        let sum = sha256_file(&dir.join("dist/server.js")).unwrap();
+        let mut files = BTreeMap::new();
+        files.insert("dist/server.js".into(), sum);
+        let manifest = RuntimeManifest {
+            version: "0.42.0".into(),
+            files,
+        };
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(verify_manifest(&dir).unwrap().as_deref(), Some("0.42.0"));
+
+        // Tampered file -> refused.
+        fs::write(dir.join("dist/server.js"), b"tampered").unwrap();
+        assert!(verify_manifest(&dir).is_err());
+
+        // Missing file -> refused.
+        fs::remove_file(dir.join("dist/server.js")).unwrap();
+        assert!(verify_manifest(&dir).is_err());
+
+        // Traversal path -> refused.
+        let mut bad_files = BTreeMap::new();
+        bad_files.insert("../escape.js".into(), "0".repeat(64));
+        let bad = RuntimeManifest {
+            version: "0.42.0".into(),
+            files: bad_files,
+        };
+        fs::write(dir.join("manifest.json"), serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(verify_manifest(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_native_env_sets_loopback_bind_host_and_drops_unrelated_secrets() {
+        let env = build_native_env(
+            8080,
+            "inst-1",
+            Path::new("/tmp/data"),
+            Some("http://127.0.0.1:11434/v1"),
+            Some("qwen2.5:7b"),
+            180_000,
+        );
+        let map: BTreeMap<String, String> = env.into_iter().collect();
+        assert_eq!(map.get("BIND_HOST").map(String::as_str), Some("127.0.0.1"));
+        assert_eq!(
+            map.get("A2A_AUTH_DISABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            map.get("LLAMA_SERVER_URL").map(String::as_str),
+            Some("http://127.0.0.1:11434/v1")
+        );
+        assert_eq!(
+            map.get("LLAMA_MODEL_ID").map(String::as_str),
+            Some("qwen2.5:7b")
+        );
+        assert!(!map.contains_key("KNAIX_TOKEN"));
+        assert!(!map.contains_key("AWS_SECRET_ACCESS_KEY"));
+
+        let mock_env = build_native_env(8080, "inst-1", Path::new("/tmp/data"), None, None, 60_000);
+        let mock_map: BTreeMap<String, String> = mock_env.into_iter().collect();
+        assert_eq!(
+            mock_map.get("GENERATION_PROVIDER").map(String::as_str),
+            Some("mock")
+        );
+    }
+}

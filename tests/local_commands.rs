@@ -271,19 +271,48 @@ fn set_default_node(home: &Path, id: &str) {
 }
 
 fn local(home: &Path, args: &[&str]) -> Run {
-    run(knaix(home).arg("local").args(args))
+    // This suite exercises the container engine (`--container` / `--docker`).
+    let mut cmd = knaix(home);
+    cmd.arg("local");
+    if args.first() == Some(&"up") {
+        cmd.arg("up").arg("--container").args(&args[1..]);
+    } else {
+        cmd.args(args);
+    }
+    run(&mut cmd)
 }
 
 #[test]
 fn without_docker_the_node_cannot_start_and_says_what_to_do() {
     let home = scratch_home("no-docker");
 
-    let up = local(&home, &["up"]);
-    assert_eq!(up.code, 7, "{}", up.err);
-    assert!(up.err.contains("Docker is not installed"), "{}", up.err);
+    let up_auto = local(&home, &["up"]);
+    assert_eq!(up_auto.code, 7, "{}", up_auto.err);
+    assert!(
+        up_auto.err.contains("No container runtime found"),
+        "{}",
+        up_auto.err
+    );
+
+    let up_docker = run(knaix(&home).args(["local", "up", "--docker"]));
+    assert_eq!(up_docker.code, 7, "{}", up_docker.err);
+    assert!(
+        up_docker.err.contains("Docker is not installed"),
+        "{}",
+        up_docker.err
+    );
+
+    let up_podman = run(knaix(&home).args(["local", "up", "--podman"]));
+    assert_eq!(up_podman.code, 7, "{}", up_podman.err);
+    assert!(
+        up_podman.err.contains("Podman is not installed"),
+        "{}",
+        up_podman.err
+    );
 
     let docker = docker(&home);
     docker.set("daemon-down", "");
+    record(&home, 8080, json!({}));
     for args in [&["up"][..], &["down"], &["logs"], &["reset", "--yes"]] {
         let r = local(&home, args);
         assert_eq!(r.code, 7, "{args:?}: {}", r.err);
@@ -535,7 +564,15 @@ fn a_failed_pull_falls_back_to_the_image_here_or_stops() {
     docker.set("present", "");
     let up = run(knaix(&home)
         .env("KNAIX_LOCAL_IMAGE", "knaix-node:dev")
-        .args(["local", "up", "--pull", "--mock", "--port", &port]));
+        .args([
+            "local",
+            "up",
+            "--container",
+            "--pull",
+            "--mock",
+            "--port",
+            &port,
+        ]));
     assert_eq!(up.code, 0, "{}{}", up.out, up.err);
     assert!(up.out.contains("Fetching knaix-node:dev"), "{}", up.out);
     assert!(
@@ -872,7 +909,7 @@ fn status_says_whether_the_node_runs_answers_and_with_what() {
     let empty: Value = serde_json::from_str(&status("json").out).unwrap();
     assert_eq!(
         empty,
-        json!({"running": false, "healthy": false, "state": null, "url": null,
+        json!({"running": false, "healthy": false, "state": null, "engine": null, "containerRuntime": null, "pid": null, "dataDir": null, "url": null,
                "modelUrl": null, "model": null, "instanceId": null, "image": null})
     );
 
@@ -885,7 +922,7 @@ fn status_says_whether_the_node_runs_answers_and_with_what() {
     let full: Value = serde_json::from_str(&status("json").out).unwrap();
     assert_eq!(
         full,
-        json!({"running": true, "healthy": true, "state": "running",
+        json!({"running": true, "healthy": true, "state": "running", "engine": "container", "containerRuntime": null, "pid": null, "dataDir": null,
                "url": format!("http://127.0.0.1:{}", node.port),
                "modelUrl": "http://localhost:11434", "model": "llama3",
                "instanceId": INSTANCE, "image": IMAGE})
@@ -1033,16 +1070,17 @@ fn connect_is_refused_until_there_is_a_running_node_and_a_session() {
         assert!(r.err.contains(want), "wanted {want:?}: {}", r.err);
     };
 
-    // Without the /bin `connected` adds: on Linux that is /usr/bin, where a
-    // real docker lives.
-    refused(local(&home, &["connect"]), 7, "Docker is not installed");
-    let docker = docker(&home);
+    // With no local.json, connect refuses with a precondition (native mode needs no Docker).
     refused(
-        connected(&home, &node, &["connect"]),
-        1,
+        local(&home, &["connect"]),
+        7,
         "No local node. Start one with 'knaix local up'.",
     );
+    // With a container local.json and no Docker on PATH, connect reports Docker missing.
     record(&home, node.port, json!({}));
+    refused(local(&home, &["connect"]), 7, "Docker is not installed");
+
+    let docker = docker(&home);
     refused(
         connected(&home, &node, &["connect"]),
         1,

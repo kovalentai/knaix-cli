@@ -479,6 +479,7 @@ enum Commands {
     ///
     /// Session commands:
     ///   /help              Show the commands
+    ///   /search <query>    Search the knowledge base without generating an answer
     ///   /source <n>        Print passage [n] from the last answer in full
     ///   /brief /normal /detailed
     ///                      How much detail answers carry
@@ -596,6 +597,22 @@ enum Commands {
         /// Remove benchmark documents left behind by an earlier interrupted run
         #[clap(long)]
         sweep: bool,
+
+        /// Benchmark the local LAN compute pool instead of a single node
+        #[clap(long)]
+        pool: bool,
+
+        /// Model label to evaluate when --pool is set
+        #[clap(long, default_value = "llama-3.3-70b-q4", requires = "pool")]
+        model: String,
+
+        /// Model weights size in GiB when --pool is set
+        #[clap(long, default_value_t = 42.5, requires = "pool")]
+        weights_gib: f64,
+
+        /// Context length in tokens when --pool is set
+        #[clap(long, default_value_t = 8192, requires = "pool")]
+        context: u64,
     },
 
     /// Check that a node retrieves and cites correctly, using a bundled corpus
@@ -774,7 +791,7 @@ enum ContextAction {
 
 #[derive(Subcommand)]
 enum LocalAction {
-    /// Start the local node (pulls the image the first time)
+    /// Start the local node (native by default; or --docker / --podman / --container)
     Up {
         /// Host port to publish the node on
         #[clap(long)]
@@ -803,9 +820,31 @@ enum LocalAction {
         #[clap(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
         generation_timeout: Option<u64>,
 
-        /// Re-pull the image even if it is already present
+        /// Re-pull the image even if it is already present (container engine only)
         #[clap(long)]
         pull: bool,
+
+        /// Run the local node natively without Docker or Podman (default)
+        #[clap(long, conflicts_with_all = ["container", "docker", "podman"])]
+        native: bool,
+
+        /// Run inside a container; auto-detects docker or podman, or accepts docker|podman
+        #[clap(
+            long,
+            value_name = "RUNTIME",
+            num_args = 0..=1,
+            default_missing_value = "auto",
+            conflicts_with_all = ["native", "docker", "podman"]
+        )]
+        container: Option<String>,
+
+        /// Run inside a Docker container (shorthand for --container=docker)
+        #[clap(long, conflicts_with_all = ["native", "container", "podman"])]
+        docker: bool,
+
+        /// Run inside a Podman container (shorthand for --container=podman)
+        #[clap(long, conflicts_with_all = ["native", "container", "docker"])]
+        podman: bool,
     },
 
     /// Pick the model that answers, and start the node if it is not running
@@ -828,7 +867,7 @@ enum LocalAction {
     /// Show whether the local node is running and healthy
     Status,
 
-    /// Show the local node's container logs
+    /// Show the local node's logs
     Logs {
         /// Number of lines to show
         #[clap(short, long, default_value = "50")]
@@ -1796,7 +1835,15 @@ async fn run() -> Result<()> {
                 mock,
                 generation_timeout,
                 pull,
-            } => local::up(port, model_url, model, mock, generation_timeout, pull).await?,
+                native,
+                container,
+                docker,
+                podman,
+            } => {
+                let mode =
+                    local::resolve_launch_mode(native, container.as_deref(), docker, podman)?;
+                local::up(port, model_url, model, mock, generation_timeout, pull, mode).await?
+            }
             LocalAction::Setup => local::setup().await?,
             LocalAction::Reset { yes } => local::reset(yes).await?,
             LocalAction::Down { purge } => local::down(purge)?,
@@ -1846,10 +1893,24 @@ async fn run() -> Result<()> {
             no_ingest,
             keep,
             sweep,
+            pool,
+            model,
+            weights_gib,
+            context,
         } => {
-            let node_id = project_node(node.or(node_id), project.as_ref());
-            if let Some(target) = nodes::resolve_target(&ctx, node_id.clone()).await? {
-                bench::run(&ctx, &target, runs, no_ingest, keep, sweep).await?;
+            if pool {
+                pool::bench::run_pool_bench(
+                    &model,
+                    weights_gib,
+                    context,
+                    ctx.output_format == "json",
+                )
+                .await?;
+            } else {
+                let node_id = project_node(node.or(node_id), project.as_ref());
+                if let Some(target) = nodes::resolve_target(&ctx, node_id.clone()).await? {
+                    bench::run(&ctx, &target, runs, no_ingest, keep, sweep).await?;
+                }
             }
         }
         Commands::Selftest {
