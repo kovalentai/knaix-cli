@@ -541,7 +541,11 @@ pub(super) async fn choose(
     let default = saved
         .as_ref()
         .and_then(|n| n.model_url.as_deref())
-        .and_then(|u| found.iter().position(|s| s.url == u))
+        .and_then(|u| {
+            found
+                .iter()
+                .position(|s| crate::model_server::same_endpoint(&s.url, u))
+        })
         .unwrap_or(0);
 
     let Some(pick) = ask.pick("What should answer?", &items, default, false) else {

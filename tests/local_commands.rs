@@ -991,6 +991,13 @@ fn logs_show_the_nodes_last_lines_as_text_or_json() {
         .calls()
         .contains(&"logs --tail 5 knaix-local".to_string()));
 
+    // `-n` is accepted as a familiar alias for `-l`/`--lines` on `local logs`.
+    let alias_out = local(&home, &["logs", "-n", "12"]);
+    assert_eq!(alias_out.code, 0, "{}", alias_out.err);
+    assert!(docker
+        .calls()
+        .contains(&"logs --tail 12 knaix-local".to_string()));
+
     let json_out = run(knaix(&home).args(["-o", "json", "local", "logs"]));
     let v: Value = serde_json::from_str(&json_out.out).unwrap();
     assert_eq!(v, json!({"lines": ["node booting", "store open"]}));
