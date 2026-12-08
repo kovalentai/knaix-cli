@@ -7,7 +7,9 @@
 
 use crate::ask::{Ask, Terminal};
 use crate::exit::{Code, WithCode};
-use crate::local::{ContainerChoice, ContainerRuntime, LaunchMode};
+use crate::hardware::{self, HardwareProfile, RecommendedModel};
+use crate::local::{AutoSetupOptions, ContainerChoice, ContainerRuntime, LaunchMode};
+use crate::model_server::FoundServer;
 use crate::nodes::{
     self, AnswerOptions, Echo, KnaixContext, Retrieval, Target, UploadOptions, Verbosity,
 };
@@ -26,6 +28,10 @@ pub struct StartOptions {
     pub allow_secrets: bool,
     /// Optional explicit runtime override (`--native`, `--docker`, `--podman`, `--container`).
     pub launch_mode: Option<LaunchMode>,
+    /// Auto-configure the best local model for this machine's compute resources (ideal for EC2/CI).
+    pub auto_model: bool,
+    /// Skip interactive confirmation prompts.
+    pub yes: bool,
 }
 
 /// Interactive choice in Step 1 of guided onboarding.
@@ -37,14 +43,23 @@ pub enum OnboardingRuntime {
     Hosted,
 }
 
+/// Interactive choice in Step 2 (Model) of guided onboarding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnboardingModelChoice {
+    UseExisting { url: String, model: String },
+    PullWithOllama { tag: String },
+    InstallOllamaAndPull { tag: String },
+    KeepMock,
+}
+
 /// Run the guided first-run workflow.
 pub async fn run(ctx: &KnaixContext, opts: StartOptions) -> Result<()> {
     let interactive =
         io::stdin().is_terminal() && io::stdout().is_terminal() && ctx.output_format != "json";
 
     ctx.debug(&format!(
-        "knaix start (interactive={interactive}, node_arg={:?}, source={:?}, launch_mode={:?})",
-        opts.node_id, opts.source, opts.launch_mode
+        "knaix start (interactive={interactive}, node_arg={:?}, source={:?}, launch_mode={:?}, auto_model={})",
+        opts.node_id, opts.source, opts.launch_mode, opts.auto_model
     ));
 
     if interactive && !ctx.quiet {
@@ -52,6 +67,9 @@ pub async fn run(ctx: &KnaixContext, opts: StartOptions) -> Result<()> {
     }
 
     let target = ensure_ready_target(ctx, opts.node_id, opts.launch_mode, interactive).await?;
+    if target.is_local() {
+        ensure_onboarding_model(ctx, opts.auto_model, opts.yes, interactive).await?;
+    }
     run_with_target(
         ctx,
         &target,
@@ -68,13 +86,14 @@ fn print_onboarding_banner() {
     println!(
         "  {}  {}",
         "knaix".bold().cyan(),
-        "Private AI on your machine, in 3 quick steps.".bold()
+        "Private AI on your machine, in 4 quick steps.".bold()
     );
     println!(
-        "  {}  ->  {}  ->  {}",
-        "[1/3] Runtime".cyan(),
-        "[2/3] Your docs".dimmed(),
-        "[3/3] First answer".dimmed()
+        "  {}  ->  {}  ->  {}  ->  {}",
+        "[1/4] Runtime".cyan(),
+        "[2/4] Model".dimmed(),
+        "[3/4] Your docs".dimmed(),
+        "[4/4] First answer".dimmed()
     );
     println!();
 }
@@ -88,7 +107,7 @@ pub fn choose_onboarding_runtime(ask: &dyn Ask) -> Option<OnboardingRuntime> {
         "Hosted Kovalent Cloud node (sign in with your account)".to_string(),
     ];
     match ask.pick(
-        "Step 1/3: How would you like to run your node?",
+        "Step 1/4: How would you like to run your node?",
         &items,
         0,
         false,
@@ -99,6 +118,187 @@ pub fn choose_onboarding_runtime(ask: &dyn Ask) -> Option<OnboardingRuntime> {
         Some(3) => Some(OnboardingRuntime::Hosted),
         _ => None,
     }
+}
+
+/// Build and run the Step 2/4 model picker based on detected hardware,
+/// discovered local model servers, and whether Ollama is installed.
+pub fn choose_onboarding_model(
+    ask: &dyn Ask,
+    profile: &HardwareProfile,
+    recommended: &RecommendedModel,
+    found: &[FoundServer],
+    ollama_installed: bool,
+) -> OnboardingModelChoice {
+    let mut items: Vec<String> = Vec::new();
+    let mut actions: Vec<OnboardingModelChoice> = Vec::new();
+
+    for server in found {
+        if let Some(model) = hardware::select_best_installed(
+            &server.models,
+            profile.usable_bytes,
+            recommended.ollama_tag,
+        ) {
+            items.push(format!(
+                "Use {} on {} ({}) [ready now]",
+                model, server.label, server.url
+            ));
+            actions.push(OnboardingModelChoice::UseExisting {
+                url: server.url.clone(),
+                model,
+            });
+        }
+    }
+
+    let ollama_running = found.iter().any(|s| s.label == "Ollama");
+    if ollama_installed || ollama_running {
+        items.push(format!(
+            "Download & connect recommended model: {} (~{:.1} GiB via Ollama)",
+            recommended.ollama_tag, recommended.weights_gib
+        ));
+        actions.push(OnboardingModelChoice::PullWithOllama {
+            tag: recommended.ollama_tag.to_string(),
+        });
+    } else {
+        items.push(format!(
+            "Install Ollama & download recommended model: {} (~{:.1} GiB)",
+            recommended.ollama_tag, recommended.weights_gib
+        ));
+        actions.push(OnboardingModelChoice::InstallOllamaAndPull {
+            tag: recommended.ollama_tag.to_string(),
+        });
+    }
+
+    items
+        .push("Continue with mock wording for now (retrieval and citations stay real)".to_string());
+    actions.push(OnboardingModelChoice::KeepMock);
+
+    match ask.pick(
+        "Step 2/4: Choose a local model for this machine",
+        &items,
+        0,
+        false,
+    ) {
+        Some(i) if i < actions.len() => actions[i].clone(),
+        _ => OnboardingModelChoice::KeepMock,
+    }
+}
+
+/// Step 2/4: analyze compute resources, recommend a fitting open-weight model,
+/// and either auto-configure (`--auto-model`) or guide the user interactively.
+async fn ensure_onboarding_model(
+    ctx: &KnaixContext,
+    auto_model: bool,
+    yes: bool,
+    interactive: bool,
+) -> Result<()> {
+    if auto_model {
+        crate::local::auto_setup(AutoSetupOptions {
+            yes: yes || !interactive,
+            no_pull: false,
+            dry_run: false,
+            model: None,
+            json: false,
+            apply_node: true,
+        })
+        .await?;
+        return Ok(());
+    }
+
+    if !interactive {
+        return Ok(());
+    }
+
+    // If a real model server is already wired on this local node, skip Step 2.
+    let saved = crate::local::load();
+    if let Some(ref node) = saved {
+        if let Some(ref url) = node.model_url {
+            if !ctx.quiet {
+                let model_name = node.model.as_deref().unwrap_or("server default");
+                println!(
+                    "{} Using configured model {} at {}.",
+                    "✓".green(),
+                    model_name.cyan(),
+                    url.cyan()
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    let profile = HardwareProfile::detect();
+    let rec = hardware::recommend_model(profile.usable_bytes, &profile.backend);
+    if !ctx.quiet {
+        println!();
+        println!("  {} {}", "Compute:".bold(), profile.summary());
+        println!(
+            "  {} {} (~{:.1} GiB) - {}",
+            "Recommended model:".bold(),
+            rec.ollama_tag.cyan(),
+            rec.weights_gib,
+            rec.reason
+        );
+    }
+
+    let found = crate::model_server::discover(None).await;
+    let ollama_installed = crate::local::ollama_on_path();
+    let term = Terminal;
+    let choice = choose_onboarding_model(&term, &profile, rec, &found, ollama_installed);
+
+    match choice {
+        OnboardingModelChoice::UseExisting { url, model } => {
+            crate::local::connect_model_and_restart(url.clone(), model.clone()).await?;
+            println!(
+                "{} Connected {} at {}.",
+                "✓".green(),
+                model.cyan(),
+                url.cyan()
+            );
+        }
+        OnboardingModelChoice::PullWithOllama { tag } => {
+            let (url, model) = crate::local::ensure_ollama_and_pull(&tag, ctx.quiet).await?;
+            crate::local::connect_model_and_restart(url.clone(), model.clone()).await?;
+            println!(
+                "{} Connected {} at {}.",
+                "✓".green(),
+                model.cyan(),
+                url.cyan()
+            );
+        }
+        OnboardingModelChoice::InstallOllamaAndPull { tag } => {
+            let cmd = hardware::ollama_install_command(std::env::consts::OS);
+            if crate::local::brew_on_path()
+                && term.confirm(&format!("Run '{cmd}' now to install Ollama?"), true)
+            {
+                crate::local::run_companion("brew", &["install", "ollama"])?;
+                let (url, model) = crate::local::ensure_ollama_and_pull(&tag, ctx.quiet).await?;
+                crate::local::connect_model_and_restart(url.clone(), model.clone()).await?;
+                println!(
+                    "{} Connected {} at {}.",
+                    "✓".green(),
+                    model.cyan(),
+                    url.cyan()
+                );
+            } else {
+                println!("  {} Install Ollama with: {}", "Next:".cyan(), cmd.bold());
+                println!(
+                    "  Then run {} to pull {} automatically.",
+                    crate::brand::cmd("local setup --auto --yes"),
+                    tag.cyan()
+                );
+                println!("  Continuing this walkthrough with mock wording (retrieval & citations stay real).");
+            }
+        }
+        OnboardingModelChoice::KeepMock => {
+            if !ctx.quiet {
+                println!(
+                    "  {} Using mock wording for now (run {} anytime to connect a model).",
+                    "Info:".blue(),
+                    crate::brand::cmd("local setup --auto --yes")
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Ensure a healthy node is ready to ingest and answer.
@@ -473,7 +673,7 @@ pub fn choose_onboarding_source(
     items.push("Skip ingest and ask what is already in this node".to_string());
 
     let picked = ask.pick(
-        "Step 2/3: What should your node read first?",
+        "Step 3/4: What should your node read first?",
         &items,
         0,
         false,
@@ -507,7 +707,7 @@ pub fn choose_onboarding_question(ask: &dyn Ask, source_label: &str) -> Result<S
     items.push("Type my own question...".to_string());
 
     match ask.pick(
-        "Step 3/3: Pick a starter question or type your own",
+        "Step 4/4: Pick a starter question or type your own",
         &items,
         0,
         false,
@@ -1086,5 +1286,136 @@ mod tests {
             .unwrap(),
             qs[0]
         );
+
+        // Step 2/4 model picker: discovered server, Ollama pull, Ollama install, mock fallback.
+        let profile = HardwareProfile {
+            backend: "metal".into(),
+            detail: "Apple silicon".into(),
+            total_bytes: 36 * (1u64 << 30),
+            usable_bytes: 23 * (1u64 << 30),
+        };
+        let rec = hardware::recommend_model(profile.usable_bytes, &profile.backend);
+        let found = vec![FoundServer {
+            url: "http://localhost:11434".into(),
+            label: "Ollama".into(),
+            models: vec![crate::model_server::ModelInfo {
+                id: "qwen2.5:14b".into(),
+                size_bytes: Some(9 * (1u64 << 30)),
+                local: true,
+            }],
+        }];
+        assert_eq!(
+            choose_onboarding_model(
+                &MockAsk {
+                    choice: Some(0),
+                    reply: String::new(),
+                },
+                &profile,
+                rec,
+                &found,
+                true,
+            ),
+            OnboardingModelChoice::UseExisting {
+                url: "http://localhost:11434".into(),
+                model: "qwen2.5:14b".into(),
+            }
+        );
+        assert_eq!(
+            choose_onboarding_model(
+                &MockAsk {
+                    choice: Some(1),
+                    reply: String::new(),
+                },
+                &profile,
+                rec,
+                &found,
+                true,
+            ),
+            OnboardingModelChoice::PullWithOllama {
+                tag: "qwen2.5:14b".into(),
+            }
+        );
+        assert_eq!(
+            choose_onboarding_model(
+                &MockAsk {
+                    choice: Some(0),
+                    reply: String::new(),
+                },
+                &profile,
+                rec,
+                &[],
+                false,
+            ),
+            OnboardingModelChoice::InstallOllamaAndPull {
+                tag: "qwen2.5:14b".into(),
+            }
+        );
+        assert_eq!(
+            choose_onboarding_model(
+                &MockAsk {
+                    choice: None,
+                    reply: String::new(),
+                },
+                &profile,
+                rec,
+                &[],
+                false,
+            ),
+            OnboardingModelChoice::KeepMock
+        );
+
+        // Non-interactive without --auto-model is a clean no-op.
+        ensure_onboarding_model(&verbose_ctx, false, true, false)
+            .await
+            .unwrap();
+
+        // Interactive with an already-configured model_url returns Ok immediately.
+        let mut node = crate::local::load().unwrap_or(crate::local::LocalNode {
+            port: 8080,
+            instance_id: "inst-m".into(),
+            image: "native".into(),
+            engine: crate::local::LocalEngine::Native,
+            container_runtime: None,
+            pid: None,
+            data_dir: None,
+            model_url: None,
+            model: None,
+            remote_id: None,
+            relay_pid: None,
+            generation_timeout_secs: None,
+            api_keys: Vec::new(),
+        });
+        node.model_url = Some("http://127.0.0.1:11434".into());
+        node.model = Some("qwen2.5:14b".into());
+        let mut local_path = crate::config::get_config_path();
+        local_path.pop();
+        local_path.push("local.json");
+        crate::fs_util::write_private(
+            &local_path,
+            serde_json::to_string_pretty(&node).unwrap().as_bytes(),
+        )
+        .unwrap();
+        ensure_onboarding_model(&verbose_ctx, false, true, true)
+            .await
+            .unwrap();
+
+        // auto_model=true against a running mock model server configures cleanly (or fails cleanly when offline).
+        let model_api = crate::testing::fake_api(vec![(
+            "GET /v1/models",
+            200,
+            serde_json::json!({"data": [{"id": "qwen2.5:14b"}]}),
+        )])
+        .await;
+        node.model_url = Some(model_api.url);
+        node.model = None;
+        crate::fs_util::write_private(
+            &local_path,
+            serde_json::to_string_pretty(&node).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let auto_err = ensure_onboarding_model(&verbose_ctx, true, true, false)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::exit::code_of(&auto_err), Code::Precondition);
     }
 }

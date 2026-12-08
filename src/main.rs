@@ -139,6 +139,14 @@ enum Commands {
         /// Run inside a Podman container (shorthand for --container=podman)
         #[clap(long, conflicts_with_all = ["native", "container", "docker"])]
         podman: bool,
+
+        /// Automatically analyze hardware and configure the best fitting local model
+        #[clap(long)]
+        auto_model: bool,
+
+        /// Skip confirmation prompts (for scripts and AWS EC2 user-data)
+        #[clap(short = 'y', long)]
+        yes: bool,
     },
 
     /// Log in to your Kovalent account (opens the browser)
@@ -870,8 +878,28 @@ enum LocalAction {
         podman: bool,
     },
 
-    /// Pick the model that answers, and start the node if it is not running
-    Setup,
+    /// Pick the model that answers, or auto-configure the best model for this machine's hardware
+    Setup {
+        /// Automatically analyze hardware, choose the best fitting model, and configure it
+        #[clap(long)]
+        auto: bool,
+
+        /// Skip confirmation prompts (for scripts and AWS EC2 user-data)
+        #[clap(short = 'y', long)]
+        yes: bool,
+
+        /// Never pull a new model; only reuse a running model server (fails closed if none found)
+        #[clap(long)]
+        no_pull: bool,
+
+        /// Analyze hardware and print the recommended model plan without making changes
+        #[clap(long)]
+        dry_run: bool,
+
+        /// Override the auto-selected Ollama model tag (for example qwen2.5:7b)
+        #[clap(short = 'm', long, value_name = "TAG")]
+        model: Option<String>,
+    },
 
     /// Download, verify (SHA-256), and install the native local Node Runtime bundle
     InstallRuntime {
@@ -1176,6 +1204,8 @@ async fn run() -> Result<()> {
             container,
             docker,
             podman,
+            auto_model,
+            yes,
         } => {
             let launch_mode = if native || container.is_some() || docker || podman {
                 Some(local::resolve_launch_mode(
@@ -1195,6 +1225,8 @@ async fn run() -> Result<()> {
                     question,
                     allow_secrets,
                     launch_mode,
+                    auto_model,
+                    yes,
                 },
             )
             .await?;
@@ -1901,7 +1933,26 @@ async fn run() -> Result<()> {
                     local::resolve_launch_mode(native, container.as_deref(), docker, podman)?;
                 local::up(port, model_url, model, mock, generation_timeout, pull, mode).await?
             }
-            LocalAction::Setup => local::setup().await?,
+            LocalAction::Setup {
+                auto,
+                yes,
+                no_pull,
+                dry_run,
+                model,
+            } => {
+                local::setup(
+                    auto,
+                    local::AutoSetupOptions {
+                        yes,
+                        no_pull,
+                        dry_run,
+                        model,
+                        json: ctx.output_format == "json",
+                        apply_node: true,
+                    },
+                )
+                .await?
+            }
             LocalAction::InstallRuntime {
                 url,
                 sha256,

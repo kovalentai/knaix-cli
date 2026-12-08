@@ -52,7 +52,10 @@ use relay::{parse_size, parse_stats_line};
 #[cfg(all(test, unix))]
 use setup::choose;
 use setup::generation_timeout_ms;
-pub use setup::setup;
+pub use setup::{
+    auto_setup, brew_on_path, connect_model_and_restart, ensure_ollama_and_pull, ollama_on_path,
+    run_companion, setup, AutoSetupOptions,
+};
 #[cfg(test)]
 use setup::{describe_model, order_by_fit, should_offer_default};
 

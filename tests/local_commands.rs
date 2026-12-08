@@ -1011,6 +1011,14 @@ fn setup_without_a_terminal_says_how_to_choose_a_model_in_a_script() {
         "{}",
         setup.err
     );
+
+    // Hardware-aware dry-run works unattended in a script and emits valid JSON.
+    let plan = local(&home, &["setup", "--auto", "--dry-run", "-o", "json"]);
+    assert_eq!(plan.code, 0, "stderr: {}", plan.err);
+    let parsed: Value = serde_json::from_str(&plan.out).unwrap();
+    assert!(parsed["hardware"]["backend"].is_string());
+    assert!(parsed["recommended"]["ollama_tag"].is_string());
+    assert!(parsed["action"].is_string());
 }
 
 const CONNECT: &str = "POST /api/instances/local/connect";
