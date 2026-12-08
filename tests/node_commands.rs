@@ -358,6 +358,7 @@ fn metrics_of_a_hosted_node_as_a_table_or_as_it_came() {
         (HEALTH, 200, json!({"healthy": false}).to_string()),
     ]);
     let metrics = knaix(&home, &sick.url, &["metrics", "alpha"]);
+    assert_eq!(metrics.code, 0, "{}", metrics.err);
     for expected in ["UNHEALTHY", "Unknown", "N/A"] {
         assert!(
             metrics.out.contains(expected),

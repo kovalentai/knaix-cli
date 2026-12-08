@@ -351,8 +351,20 @@ pub(super) fn docker(args: &[&str]) -> Result<String> {
 /// which is indistinguishable from a hang -- and the first run is exactly when
 /// a user has least reason to assume it is working.
 pub(super) fn runtime_streaming(rt: ContainerRuntime, args: &[&str]) -> Result<()> {
-    let status = runtime_command(rt)
-        .args(args)
+    runtime_streaming_with_env(rt, args, &[])
+}
+
+pub(super) fn runtime_streaming_with_env(
+    rt: ContainerRuntime,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<()> {
+    let mut cmd = runtime_command(rt);
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let status = cmd
         .status()
         .with_context(|| {
             format!(

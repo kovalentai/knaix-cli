@@ -448,8 +448,10 @@ pub struct NativeSandboxPlan {
 ///
 /// Denies all `/Users` and `/Volumes` reads/writes except `runtime_dir` (RO),
 /// `node_bin`'s directory (RO, for nvm/volta/homebrew), and `data_dir` (RW).
-/// Network stays loopback-only unless a non-loopback model server was explicitly
-/// requested.
+/// Inbound traffic stays strictly loopback-only; outbound permits loopback,
+/// DNS resolution (`/private/var/run/mDNSResponder` and port 53), and HTTP/HTTPS
+/// (80/443) for URL ingestion (SSRF-guarded inside the Node Runtime), expanding
+/// to arbitrary outbound TCP only when a non-loopback model server is configured.
 pub fn native_node_sandbox_exec_profile(p: &NativeNodeSandboxPaths) -> String {
     let q = |path: &Path| {
         path.display()
@@ -466,7 +468,9 @@ pub fn native_node_sandbox_exec_profile(p: &NativeNodeSandboxPaths) -> String {
     let outbound_net = if p.allow_remote_model_outbound {
         "(allow network-outbound (remote tcp))\n"
     } else {
-        "(allow network-outbound (remote ip \"localhost:*\"))\n"
+        "(allow network-outbound (remote ip \"localhost:*\"))\n\
+         (allow network-outbound (remote tcp \"*:80\"))\n\
+         (allow network-outbound (remote tcp \"*:443\"))\n"
     };
     format!(
         r#"(version 1)
@@ -474,7 +478,10 @@ pub fn native_node_sandbox_exec_profile(p: &NativeNodeSandboxPaths) -> String {
 (deny network*)
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
-{outbound_net}(allow network-outbound (literal "/private/var/run/syslog"))
+{outbound_net}(allow network-outbound (remote udp "*:53"))
+(allow network-outbound (remote tcp "*:53"))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow network-outbound (literal "/private/var/run/syslog"))
 (deny file-read* file-write* (subpath "/Users") (subpath "/Volumes"))
 (deny file-write*)
 (allow file-write* (subpath "/private/var/folders") (subpath "/private/tmp") (subpath "/dev"))
@@ -1045,7 +1052,23 @@ mod tests {
             profile.contains("(allow network-outbound (remote ip \"localhost:*\"))"),
             "{profile}"
         );
-        assert!(!profile.contains("(remote tcp)"), "{profile}");
+        assert!(
+            profile.contains("(allow network-outbound (remote tcp \"*:80\"))"),
+            "{profile}"
+        );
+        assert!(
+            profile.contains("(allow network-outbound (remote tcp \"*:443\"))"),
+            "{profile}"
+        );
+        assert!(
+            profile
+                .contains("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))"),
+            "{profile}"
+        );
+        assert!(
+            !profile.contains("(allow network-outbound (remote tcp))"),
+            "{profile}"
+        );
         assert!(
             profile.contains("(deny file-read* file-write* (subpath \"/Users\")"),
             "{profile}"

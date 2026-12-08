@@ -224,6 +224,40 @@ fn server_message(body: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
+/// Canonical key for deduplicating model server URLs so `http://127.0.0.1:11434`,
+/// `http://localhost:11434`, `http://[::1]:11434`, and trailing `/v1` variants
+/// collapse into a single row in `knaix local setup`.
+fn canonical_endpoint_key(raw: &str) -> Option<(String, String, Option<u16>, String)> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = match parsed.host() {
+        Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => "loopback".to_string(),
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => "loopback".to_string(),
+        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => "loopback".to_string(),
+        Some(other) => other.to_string().to_ascii_lowercase(),
+        None => return None,
+    };
+    let path = parsed
+        .path()
+        .trim_end_matches('/')
+        .trim_end_matches("/v1")
+        .to_string();
+    Some((
+        parsed.scheme().to_ascii_lowercase(),
+        host,
+        parsed.port_or_known_default(),
+        path,
+    ))
+}
+
+/// True when two server URLs refer to the same endpoint (treating `localhost`,
+/// `127.0.0.1`, and `[::1]` on the same port as identical).
+pub fn same_endpoint(a: &str, b: &str) -> bool {
+    match (canonical_endpoint_key(a), canonical_endpoint_key(b)) {
+        (Some(ka), Some(kb)) => ka == kb,
+        _ => a.trim_end_matches('/') == b.trim_end_matches('/'),
+    }
+}
+
 /// Probe the usual ports, plus the remembered URL if there is one, in
 /// parallel. The slowest answer bounds the wait, not the sum.
 pub async fn discover(remembered: Option<String>) -> Vec<FoundServer> {
@@ -242,7 +276,7 @@ pub async fn discover(remembered: Option<String>) -> Vec<FoundServer> {
         } else {
             *label
         };
-        if !targets.iter().any(|(t, _)| t == url) {
+        if !targets.iter().any(|(t, _)| same_endpoint(t, url)) {
             targets.push((url.to_string(), display_label.to_string()));
         }
     }
@@ -255,6 +289,27 @@ pub async fn discover(remembered: Option<String>) -> Vec<FoundServer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_aliases_and_v1_suffixes_deduplicate_to_one_server() {
+        assert!(same_endpoint(
+            "http://127.0.0.1:11434",
+            "http://localhost:11434"
+        ));
+        assert!(same_endpoint(
+            "http://[::1]:11434/v1/",
+            "http://localhost:11434"
+        ));
+        assert!(!same_endpoint(
+            "http://127.0.0.1:11434",
+            "http://localhost:1234"
+        ));
+        assert!(!same_endpoint(
+            "http://192.168.1.50:11434",
+            "http://localhost:11434"
+        ));
+        assert!(same_endpoint("not-a-url/", "not-a-url"));
+    }
 
     #[test]
     fn the_models_endpoint_tolerates_how_base_urls_are_quoted() {

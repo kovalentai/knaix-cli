@@ -940,7 +940,7 @@ enum LocalAction {
     /// Show the local node's logs
     Logs {
         /// Number of lines to show
-        #[clap(short, long, default_value = "50")]
+        #[clap(short = 'l', short_alias = 'n', long, default_value = "50")]
         lines: usize,
     },
 

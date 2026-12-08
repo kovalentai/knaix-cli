@@ -36,7 +36,8 @@ pub(crate) use docker::UsePodman;
 use docker::{
     active_container_runtime, container_state_with, docker, image_present_with, port_mapping,
     published_on_loopback_only, reachable_from_container_for, resolve_container_runtime,
-    running_image_matches_with, runtime_available, runtime_cmd, runtime_streaming, LOOPBACK_HOST,
+    running_image_matches_with, runtime_available, runtime_cmd, runtime_streaming,
+    runtime_streaming_with_env, LOOPBACK_HOST,
 };
 pub use docker::{
     container_runtime_version, container_state, container_usage, docker_probe, log_lines,
@@ -346,6 +347,44 @@ fn make_local_default_if_unset() -> DefaultOutcome {
     }
 }
 
+/// Pull `tag`, automatically retrying anonymously if a stale/expired `ghcr.io`
+/// credential in the user's Docker/Podman config caused GHCR to reject a pull
+/// of Kovalent's public image with `denied: denied`.
+fn pull_image(rt: ContainerRuntime, tag: &str) -> Result<()> {
+    match runtime_streaming(rt, &["pull", tag]) {
+        Ok(()) => Ok(()),
+        Err(first_err) if tag.starts_with("ghcr.io/kovalentai/") => {
+            println!(
+                "{} Pull failed (often caused by an expired ghcr.io token); retrying anonymous pull...",
+                "Info:".blue()
+            );
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let tmp = std::env::temp_dir()
+                .join(format!("knaix-anon-pull-{}-{nanos}", std::process::id()));
+            let _ = std::fs::create_dir_all(&tmp);
+            let cfg_file = tmp.join("config.json");
+            let _ = std::fs::write(&cfg_file, "{}\n");
+            let (env_key, env_val) = match rt {
+                ContainerRuntime::Docker => ("DOCKER_CONFIG", tmp.to_string_lossy().into_owned()),
+                ContainerRuntime::Podman => (
+                    "REGISTRY_AUTH_FILE",
+                    cfg_file.to_string_lossy().into_owned(),
+                ),
+            };
+            let retry = runtime_streaming_with_env(rt, &["pull", tag], &[(env_key, &env_val)]);
+            let _ = std::fs::remove_dir_all(&tmp);
+            match retry {
+                Ok(()) => Ok(()),
+                Err(_) => Err(first_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub async fn up(
     port: Option<u16>,
     model_url: Option<String>,
@@ -441,12 +480,15 @@ pub async fn up(
             "Info:".blue(),
             tag.cyan()
         );
-        if let Err(e) = runtime_streaming(rt, &["pull", &tag]) {
+        if let Err(e) = pull_image(rt, &tag) {
             if !image_present_with(rt, &tag) {
                 return Err(anyhow!(
-                    "Could not pull {}: {}\n       Set KNAIX_LOCAL_IMAGE to an image you already have if you are running a local build.",
+                    "Could not pull {}: {}\n       \
+                     Set KNAIX_LOCAL_IMAGE to an image you already have if you are running a local build.\n       \
+                     If you have an expired ghcr.io login, run '{} logout ghcr.io' and retry.",
                     tag,
-                    e
+                    e,
+                    rt.binary()
                 ));
             }
             println!(
