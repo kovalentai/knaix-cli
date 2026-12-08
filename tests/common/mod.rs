@@ -72,16 +72,27 @@ pub fn server_answering(answer: impl Fn(&Call) -> (u16, String) + Send + 'static
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
+            let Ok(clone) = stream.try_clone() else {
                 continue;
+            };
+            let mut reader = BufReader::new(clone);
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => continue,
+                Ok(_) => {}
             }
             let route = line.split(' ').take(2).collect::<Vec<_>>().join(" ");
             let (mut auth, mut length) = (None, 0usize);
+            let mut read_failed = false;
             loop {
                 let mut header = String::new();
-                reader.read_line(&mut header).unwrap();
+                match reader.read_line(&mut header) {
+                    Ok(0) | Err(_) => {
+                        read_failed = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                }
                 let header = header.trim_end();
                 if header.is_empty() {
                     break;
@@ -89,12 +100,17 @@ pub fn server_answering(answer: impl Fn(&Call) -> (u16, String) + Send + 'static
                 let (name, value) = header.split_once(": ").unwrap_or((header, ""));
                 match name.to_ascii_lowercase().as_str() {
                     "authorization" => auth = Some(value.to_string()),
-                    "content-length" => length = value.parse().unwrap(),
+                    "content-length" => length = value.parse().unwrap_or(0),
                     _ => {}
                 }
             }
+            if read_failed {
+                continue;
+            }
             let mut body = vec![0u8; length];
-            reader.read_exact(&mut body).unwrap();
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
             let call = Call {
                 route,
                 auth,
@@ -106,11 +122,18 @@ pub fn server_answering(answer: impl Fn(&Call) -> (u16, String) + Send + 'static
             if status == DROP {
                 continue;
             }
-            let _ = write!(
-                stream,
+            let response = format!(
                 "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            // Half-close and wait briefly for client EOF so Windows loopback does not
+            // turn a fast closesocket() into WSAECONNRESET while reqwest reads the body.
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let mut drain = [0u8; 64];
+            while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
         }
     });
     Server { url, calls }

@@ -86,7 +86,9 @@ case "$1" in
       *Config.Image*) cat "$d/image" ;;
     esac ;;
   image) [ -e "$d/present" ] || exit 1 ;;
-  pull) [ -e "$d/pull-fails" ] && exit 1; touch "$d/present" ;;
+  pull)
+    if [ -e "$d/pull-needs-anon" ] && [ -z "$DOCKER_CONFIG" ] && [ -z "$REGISTRY_AUTH_FILE" ]; then exit 1; fi
+    [ -e "$d/pull-fails" ] && exit 1; touch "$d/present" ;;
   run)
     for a in "$@"; do last="$a"; done
     echo "$last" > "$d/image"
@@ -587,6 +589,42 @@ fn a_failed_pull_falls_back_to_the_image_here_or_stops() {
     );
     assert!(the_run(&docker.calls()).ends_with(" knaix-node:dev"));
     assert_eq!(recorded(&home).unwrap()["image"], "knaix-node:dev");
+}
+
+#[test]
+fn ghcr_pull_retries_anonymously_on_stale_credentials() {
+    // Docker retries with DOCKER_CONFIG pointing to a clean empty directory.
+    let home = scratch_home("pull-anon-docker");
+    let dk = docker(&home);
+    let dk_node = node();
+    let port = dk_node.port.to_string();
+    dk.set("pull-needs-anon", "")
+        .set("port", &format!("127.0.0.1:{port}\n"));
+
+    let up = local(&home, &["up", "--port", &port, "--mock"]);
+    assert_eq!(up.code, 0, "{}{}", up.out, up.err);
+    assert!(up.out.contains("retrying anonymous pull"), "{}", up.out);
+    let pulls: Vec<_> = dk
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("pull "))
+        .collect();
+    assert_eq!(pulls.len(), 2, "expected initial pull + anonymous retry");
+
+    // Podman retries with REGISTRY_AUTH_FILE pointing to an empty auth JSON.
+    let pod_home = scratch_home("pull-anon-podman");
+    let _dk = docker(&pod_home);
+    fs::rename(pod_home.join("bin/docker"), pod_home.join("bin/podman")).unwrap();
+    fs::rename(pod_home.join("bin/docker.d"), pod_home.join("bin/podman.d")).unwrap();
+    let pod_dir = pod_home.join("bin/podman.d");
+    let pod_node = node();
+    let pod_port = pod_node.port.to_string();
+    fs::write(pod_dir.join("pull-needs-anon"), "").unwrap();
+    fs::write(pod_dir.join("port"), format!("127.0.0.1:{pod_port}\n")).unwrap();
+
+    let up = run(knaix(&pod_home).args(["local", "up", "--podman", "--port", &pod_port, "--mock"]));
+    assert_eq!(up.code, 0, "{}{}", up.out, up.err);
+    assert!(up.out.contains("retrying anonymous pull"), "{}", up.out);
 }
 
 #[test]
