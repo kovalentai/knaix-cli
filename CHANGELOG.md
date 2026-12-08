@@ -2,6 +2,16 @@
 
 All notable changes to the Knaix CLI will be documented in this file.
 
+## [0.11.0] - 2026-12-07
+
+This release adds hardware-aware local model recommendations, a 4-step guided `knaix start` experience with optional Ollama setup, and unattended `--auto` model configuration for AWS EC2 user-data scripts and CI pipelines. All existing flags and `local.json` state files remain backward compatible.
+
+### Added
+
+- **Hardware-aware local model advisor (`src/hardware.rs`).** Probes Apple Silicon Metal unified memory, NVIDIA CUDA VRAM (including multi-GPU EC2 `g5`/`g6`/`p4`/`p5`), AMD ROCm VRAM, or host CPU RAM, and recommends the strongest fitting non-reasoning open-weight model (`llama3.3:70b`, `qwen2.5:32b`, `qwen2.5:14b`, `qwen2.5:7b`, `llama3.2:3b`, `qwen2.5:1.5b`) while capping CPU-only hosts for practical response latency.
+- **4-step guided onboarding in `knaix start` (`Runtime -> Model -> Your docs -> First answer`).** Step 2 displays detected compute and the recommended model, discovers running local servers (Ollama, LM Studio, vLLM, `llama-server`, LAN pool), and offers guided model download via Ollama (including optional Homebrew install on macOS or the exact OS install command on Linux/Windows) alongside mock fallback. Added `--auto-model` and `-y/--yes` passthrough flags.
+- **Unattended hardware-aware setup (`knaix local setup --auto`).** Supports `--auto`, `-y/--yes`, `--dry-run`, `--no-pull`, `-m/--model <TAG>`, and `-o json` so AWS EC2 `user-data` scripts and shell automation can inspect or configure the best fitting local model deterministically, failing closed with exit code `7` (`Precondition`) if no model runtime can be configured.
+
 ## [0.10.0] - 2026-12-07
 
 This release removes the Docker requirement for running a local node (native execution is now the default, with first-class `--docker`, `--podman`, and `--container` opt-in), adds account-free LAN compute pooling (`knaix pool` and `knaix bench --pool`), upgrades `knaix start` with an interactive 3-step onboarding flow, and polishes daily-driver workflows (`watch --prune`, `trace --since`, and REPL `/search --full`). Existing scripts and `local.json` state files remain backward compatible.
