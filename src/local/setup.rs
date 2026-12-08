@@ -261,6 +261,38 @@ pub async fn ensure_ollama_and_pull(tag: &str, quiet: bool) -> Result<(String, S
     Ok((OLLAMA_DEFAULT_URL.to_string(), tag.to_string()))
 }
 
+/// Switch `default_node_id` in `~/.knaix/config.json` to `"local"` so follow-up
+/// commands (`knaix chat`, `repl`, `search`, `upload`) talk to the local node
+/// immediately without needing `-n local` or a separate `knaix use local`.
+///
+/// Returns the previous non-local default node ID (if any) so callers can print
+/// a one-line switch-back hint.
+pub fn set_local_as_default(quiet: bool) -> Result<Option<String>> {
+    let mut cfg = crate::config::load_stored_config();
+    if cfg.default_node_id.as_deref() == Some(LOCAL_NODE_ID) {
+        return Ok(None);
+    }
+    let previous = cfg.default_node_id.replace(LOCAL_NODE_ID.to_string());
+    crate::config::save_config(&cfg)?;
+    if !quiet {
+        match &previous {
+            Some(old) => println!(
+                "{} Default node set to {} (was {}; switch back anytime with {}).",
+                "✓".green(),
+                LOCAL_NODE_ID.cyan(),
+                old.dimmed(),
+                crate::brand::cmd(&format!("use {old}"))
+            ),
+            None => println!(
+                "{} Default node set to {} (knaix chat, repl, and upload now target it automatically).",
+                "✓".green(),
+                LOCAL_NODE_ID.cyan()
+            ),
+        }
+    }
+    Ok(previous)
+}
+
 /// Persist `(model_url, model)` onto local state and restart/start the local node.
 pub async fn connect_model_and_restart(url: String, model: String) -> Result<()> {
     let node = remember_choice(load(), Some(url), Some(model))?;
@@ -407,6 +439,7 @@ pub async fn auto_setup(opts: AutoSetupOptions) -> Result<Option<(String, String
     let node = remember_choice(saved, Some(url.clone()), Some(model.clone()))?;
     if opts.apply_node {
         apply_node_choice(&node).await?;
+        let _ = set_local_as_default(opts.json);
     }
 
     if opts.json {
@@ -994,12 +1027,13 @@ mod auto_tests {
         .is_none());
         assert!(load().is_none());
 
-        // Non-dry-run with no_pull on an empty environment fails closed with Precondition (7).
+        // Non-dry-run with no_pull and an unhosted pinned model fails closed with Precondition (7)
+        // even when a developer machine already has Ollama running locally.
         let err = auto_setup(AutoSetupOptions {
             yes: true,
             no_pull: true,
             dry_run: false,
-            model: None,
+            model: Some("knaix-nonexistent-test-model:999b".into()),
             json: true,
             apply_node: false,
         })
@@ -1057,7 +1091,7 @@ mod auto_tests {
         let model_api = crate::testing::fake_api(vec![(
             "GET /v1/models",
             200,
-            serde_json::json!({"data": [{"id": "qwen2.5:14b"}]}),
+            serde_json::json!({"data": [{"id": "knaix-mock-local-model"}]}),
         )])
         .await;
         remember_choice(load(), Some(model_api.url.clone()), None).unwrap();
@@ -1065,20 +1099,23 @@ mod auto_tests {
             yes: true,
             no_pull: true,
             dry_run: false,
-            model: None,
+            model: Some("knaix-mock-local-model".into()),
             json: true,
             apply_node: false,
         })
         .await
         .unwrap();
-        assert_eq!(connected, Some((model_api.url, "qwen2.5:14b".to_string())));
+        assert_eq!(
+            connected,
+            Some((model_api.url, "knaix-mock-local-model".to_string()))
+        );
 
         // Text-mode ConnectExisting + ensure_ollama_and_pull error path when Ollama is absent.
         let connected_text = auto_setup(AutoSetupOptions {
             yes: true,
             no_pull: true,
             dry_run: false,
-            model: None,
+            model: Some("knaix-mock-local-model".into()),
             json: false,
             apply_node: false,
         })
@@ -1096,5 +1133,30 @@ mod auto_tests {
         let closed =
             ensure_ollama_running_at("http://127.0.0.1:9", Duration::from_millis(50)).await;
         assert!(closed.is_err());
+
+        // set_local_as_default wires empty config, replaces a previous hosted default, and is idempotent.
+        assert_eq!(set_local_as_default(false).unwrap(), None);
+        assert_eq!(
+            crate::config::load_stored_config()
+                .default_node_id
+                .as_deref(),
+            Some(LOCAL_NODE_ID)
+        );
+        // Already local -> idempotent no-op.
+        assert_eq!(set_local_as_default(false).unwrap(), None);
+
+        let mut cfg = crate::config::load_stored_config();
+        cfg.default_node_id = Some("hosted-node-123".into());
+        crate::config::save_config(&cfg).unwrap();
+        assert_eq!(
+            set_local_as_default(false).unwrap().as_deref(),
+            Some("hosted-node-123")
+        );
+        assert_eq!(
+            crate::config::load_stored_config()
+                .default_node_id
+                .as_deref(),
+            Some(LOCAL_NODE_ID)
+        );
     }
 }

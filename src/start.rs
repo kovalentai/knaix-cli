@@ -68,6 +68,7 @@ pub async fn run(ctx: &KnaixContext, opts: StartOptions) -> Result<()> {
 
     let target = ensure_ready_target(ctx, opts.node_id, opts.launch_mode, interactive).await?;
     if target.is_local() {
+        let _ = crate::local::set_local_as_default(ctx.quiet || ctx.output_format == "json");
         ensure_onboarding_model(ctx, opts.auto_model, opts.yes, interactive).await?;
     }
     run_with_target(
