@@ -947,7 +947,7 @@ fn status_says_whether_the_node_runs_answers_and_with_what() {
     let empty: Value = serde_json::from_str(&status("json").out).unwrap();
     assert_eq!(
         empty,
-        json!({"running": false, "healthy": false, "state": null, "engine": null, "containerRuntime": null, "sandbox": null, "pid": null, "dataDir": null, "url": null,
+        json!({"running": false, "healthy": false, "state": null, "engine": null, "containerRuntime": null, "sandbox": null, "bindHost": null, "pid": null, "dataDir": null, "url": null,
                "modelUrl": null, "model": null, "instanceId": null, "image": null})
     );
 
@@ -960,7 +960,7 @@ fn status_says_whether_the_node_runs_answers_and_with_what() {
     let full: Value = serde_json::from_str(&status("json").out).unwrap();
     assert_eq!(
         full,
-        json!({"running": true, "healthy": true, "state": "running", "engine": "container", "containerRuntime": null, "sandbox": null, "pid": null, "dataDir": null,
+        json!({"running": true, "healthy": true, "state": "running", "engine": "container", "containerRuntime": null, "sandbox": null, "bindHost": null, "pid": null, "dataDir": null,
                "url": format!("http://127.0.0.1:{}", node.port),
                "modelUrl": "http://localhost:11434", "model": "llama3",
                "instanceId": INSTANCE, "image": IMAGE})

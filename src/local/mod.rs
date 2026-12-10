@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub mod backup;
 mod docker;
 pub mod installer;
 pub mod native;
@@ -95,6 +96,8 @@ pub struct LocalKeyRecord {
     pub label: String,
     pub token_hash: String,
     pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 /// Which runtime engine backs the local node (ADR 0017).
@@ -181,9 +184,12 @@ pub struct LocalNode {
     /// On-disk PGlite data directory when running with `LocalEngine::Native`.
     #[serde(default)]
     pub data_dir: Option<String>,
-    /// Active OS sandbox mode when running natively (`sandbox-exec`, `bwrap`, or `direct`).
+    /// Active OS sandbox mode when running natively (`sandbox-exec`, `bwrap`, `container`, `none`, or `direct`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
+    /// Explicit bind IP recorded when started with `--bind` (defaults to `127.0.0.1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_host: Option<String>,
     /// The model server the node was last started against, remembered so a
     /// later `up` does not silently drop back to the mock. Absent on state
     /// written before this was recorded, and when the mock is in use.
@@ -213,7 +219,15 @@ pub struct LocalNode {
 
 impl LocalNode {
     pub fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        let host = match self.bind_host.as_deref() {
+            Some(h) if !h.is_empty() && h != "0.0.0.0" && h != "::" => h,
+            _ => "127.0.0.1",
+        };
+        if host.contains(':') {
+            format!("http://[{}]:{}", host, self.port)
+        } else {
+            format!("http://{}:{}", host, self.port)
+        }
     }
 }
 
@@ -415,6 +429,42 @@ fn pull_image(rt: ContainerRuntime, tag: &str) -> Result<()> {
     }
 }
 
+/// Structured launch options for `knaix local up`.
+#[derive(Debug, Clone)]
+pub struct UpOptions {
+    pub port: Option<u16>,
+    pub bind: Option<String>,
+    pub model_url: Option<String>,
+    pub model: Option<String>,
+    pub mock: bool,
+    pub generation_timeout: Option<u64>,
+    pub pull: bool,
+    pub mode: LaunchMode,
+    pub restart: bool,
+    pub foreground: bool,
+    pub sandbox: native::SandboxMode,
+    pub quiet: bool,
+}
+
+impl Default for UpOptions {
+    fn default() -> Self {
+        Self {
+            port: None,
+            bind: None,
+            model_url: None,
+            model: None,
+            mock: false,
+            generation_timeout: None,
+            pull: false,
+            mode: LaunchMode::Native,
+            restart: false,
+            foreground: false,
+            sandbox: native::SandboxMode::Auto,
+            quiet: false,
+        }
+    }
+}
+
 pub async fn up(
     port: Option<u16>,
     model_url: Option<String>,
@@ -424,7 +474,7 @@ pub async fn up(
     pull: bool,
     mode: LaunchMode,
 ) -> Result<()> {
-    up_with_options(
+    up_configured(UpOptions {
         port,
         model_url,
         model,
@@ -432,9 +482,8 @@ pub async fn up(
         generation_timeout,
         pull,
         mode,
-        false,
-        false,
-    )
+        ..UpOptions::default()
+    })
     .await
 }
 
@@ -450,20 +499,67 @@ pub async fn up_with_options(
     restart: bool,
     quiet: bool,
 ) -> Result<()> {
+    up_configured(UpOptions {
+        port,
+        model_url,
+        model,
+        mock,
+        generation_timeout,
+        pull,
+        mode,
+        restart,
+        quiet,
+        ..UpOptions::default()
+    })
+    .await
+}
+
+pub async fn up_configured(opts: UpOptions) -> Result<()> {
+    let UpOptions {
+        port,
+        bind,
+        model_url,
+        model,
+        mock,
+        generation_timeout,
+        pull,
+        mode,
+        restart,
+        foreground,
+        sandbox,
+        quiet,
+    } = opts;
     let rt = match mode {
         LaunchMode::Native => {
             return up_native(
                 port,
+                bind,
                 model_url,
                 model,
                 mock,
                 generation_timeout,
                 restart,
+                foreground,
+                sandbox,
                 quiet,
             )
             .await;
         }
-        LaunchMode::Container(choice) => resolve_container_runtime(choice)?,
+        LaunchMode::Container(choice) => {
+            if foreground {
+                return Err(anyhow!(
+                    "--foreground is supported with the native runtime (--native)."
+                ))
+                .coded(Code::Usage);
+            }
+            if bind.is_some() {
+                return Err(anyhow!(
+                    "--bind is supported with the native runtime (--native); container mode always publishes on 127.0.0.1."
+                ))
+                .coded(Code::Usage);
+            }
+            resolve_container_runtime(choice)?
+        }
     };
     runtime_available(rt)?;
 
@@ -748,6 +844,7 @@ pub async fn up_with_options(
         pid: None,
         data_dir: None,
         sandbox: Some(format!("container:{}", rt.binary())),
+        bind_host: None,
         model_url: launch.model_url.clone(),
         model: launch.model.clone(),
         remote_id: prev_remote_id,
@@ -1084,18 +1181,26 @@ async fn wait_until_ready(node: &LocalNode, quiet: bool) -> Result<()> {
 /// I ingested and let me start over", which is exactly what someone hits after
 /// testing against a corpus they no longer want in their answers.
 /// Start the local node natively without Docker (ADR 0017).
+#[allow(clippy::too_many_arguments)]
 async fn up_native(
     port: Option<u16>,
+    bind: Option<String>,
     model_url: Option<String>,
     model: Option<String>,
     mock: bool,
     generation_timeout: Option<u64>,
     restart: bool,
+    foreground: bool,
+    sandbox: native::SandboxMode,
     quiet: bool,
 ) -> Result<()> {
+    let bind_host = match bind {
+        Some(raw) => native::validate_bind_host(&raw)?,
+        None => "127.0.0.1".to_string(),
+    };
     let saved = load();
     if let Some(existing) = saved.as_ref().filter(|n| native::is_native_running(n)) {
-        if restart {
+        if restart || foreground {
             if let Some(pid) = existing.pid {
                 native::stop_native_pid(pid);
             }
@@ -1181,15 +1286,21 @@ async fn up_native(
         generation_timeout_ms(launch.model_url.as_deref(), launch.generation_timeout_secs)
             .unwrap_or(DEFAULT_GENERATION_TIMEOUT_SECS * 1000);
 
-    let (pid, sandbox_mode) = native::spawn_native(
+    let (mut child, sandbox_mode) = native::spawn_native_configured(
         &layout,
-        launch.port,
-        &instance_id,
-        &data_path,
-        launch.model_url.as_deref(),
-        launch.model.as_deref(),
-        timeout_ms,
+        &native::NativeSpawnConfig {
+            port: launch.port,
+            bind_host: &bind_host,
+            instance_id: &instance_id,
+            data_path: &data_path,
+            model_url: launch.model_url.as_deref(),
+            model: launch.model.as_deref(),
+            generation_timeout_ms: timeout_ms,
+            sandbox,
+            foreground,
+        },
     )?;
+    let pid = child.id();
 
     let node = LocalNode {
         port: launch.port,
@@ -1200,6 +1311,11 @@ async fn up_native(
         pid: Some(pid),
         data_dir: Some(data_path.to_string_lossy().into_owned()),
         sandbox: Some(sandbox_mode.to_string()),
+        bind_host: if bind_host == "127.0.0.1" {
+            None
+        } else {
+            Some(bind_host.clone())
+        },
         model_url: launch.model_url.clone(),
         model: launch.model.clone(),
         remote_id: prev_remote_id,
@@ -1208,6 +1324,39 @@ async fn up_native(
         api_keys: prev_api_keys,
     };
     save(&node)?;
+
+    if foreground {
+        if !quiet && bind_host != "127.0.0.1" {
+            eprintln!(
+                "{} Binding native local node on {}:{} (sandbox: {}).",
+                "Info:".blue(),
+                bind_host,
+                node.port,
+                sandbox_mode
+            );
+        }
+        let mut wait_handle = tokio::task::spawn_blocking(move || child.wait());
+        let exit_status = tokio::select! {
+            _ = crate::pool::shutdown_signal() => {
+                native::stop_native_pid(pid);
+                wait_handle.await.ok().and_then(|r| r.ok())
+            }
+            res = &mut wait_handle => {
+                res.ok().and_then(|r| r.ok())
+            }
+        };
+        let mut stopped = node;
+        stopped.pid = None;
+        let _ = save(&stopped);
+        if let Some(status) = exit_status {
+            if !status.success() {
+                if let Some(code) = status.code() {
+                    return Err(anyhow!("Native local node exited with status code {code}."));
+                }
+            }
+        }
+        return Ok(());
+    }
 
     if let Err(err) = wait_until_ready(&node, quiet).await {
         // Tear down the spawned child on startup timeout/failure so we never
@@ -1408,6 +1557,79 @@ pub fn summarize() -> LocalSummary {
     LocalSummary { state, url }
 }
 
+/// Probe whether the local node is running and answers `GET /health` with 2xx.
+///
+/// Exits `0` when healthy and `Code::Unavailable` (exit 4) when stopped,
+/// unreachable, or still unhealthy after `timeout_secs` (with `--wait`).
+pub async fn health(json: bool, wait: bool, timeout_secs: u64) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let client = crate::fs_util::http_client(std::time::Duration::from_secs(2))?;
+
+    loop {
+        let node = load();
+        let healthy = match &node {
+            Some(n) => {
+                let running = match n.engine {
+                    LocalEngine::Native => native::is_native_running(n),
+                    LocalEngine::Container => container_state().as_deref() == Some("running"),
+                };
+                if running {
+                    client
+                        .get(format!("{}/health", n.base_url()))
+                        .send()
+                        .await
+                        .map(|r| r.status().is_success())
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+
+        if healthy {
+            let n = node.as_ref().expect("healthy implies node exists");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "healthy": true,
+                        "url": n.base_url(),
+                        "engine": n.engine,
+                        "port": n.port,
+                        "instanceId": n.instance_id,
+                    }))?
+                );
+            } else {
+                println!("ok ({})", n.base_url());
+            }
+            return Ok(());
+        }
+
+        if !wait || std::time::Instant::now() >= deadline {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "healthy": false,
+                        "url": node.as_ref().map(|n| n.base_url()),
+                        "engine": node.as_ref().map(|n| n.engine),
+                    }))?
+                );
+            }
+            return Err(anyhow!("Local node is not healthy.")).coded(Code::Unavailable);
+        }
+
+        tokio::select! {
+            _ = crate::pool::shutdown_signal() => {
+                return Err(anyhow!("Health wait interrupted before the local node became ready."))
+                    .coded(Code::Unavailable);
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        }
+    }
+}
+
 pub async fn status(json: bool) -> Result<()> {
     let node = load();
     let is_native = node
@@ -1450,6 +1672,7 @@ pub async fn status(json: bool) -> Result<()> {
                 "engine": node.as_ref().map(|n| n.engine),
                 "containerRuntime": node.as_ref().and_then(|n| n.container_runtime),
                 "sandbox": node.as_ref().and_then(|n| n.sandbox.clone()),
+                "bindHost": node.as_ref().and_then(|n| n.bind_host.clone()),
                 "pid": live_pid,
                 "dataDir": node.as_ref().and_then(|n| n.data_dir.clone()),
                 "url": node.as_ref().map(|n| n.base_url()),
@@ -1826,6 +2049,7 @@ mod tests {
             pid: None,
             data_dir: None,
             sandbox: None,
+            bind_host: None,
             model_url: url.map(String::from),
             model: model.map(String::from),
             remote_id: None,

@@ -43,7 +43,7 @@ pub(crate) const TOKEN_PREFIX: &str = "kvk_";
 
 /// What a minted local key may do: everything the MCP and OpenAI surfaces cover,
 /// since the user minting it on their own machine is the tenant.
-const LOCAL_SCOPES: [&str; 3] = ["chat", "knowledge:read", "knowledge:write"];
+pub(crate) const LOCAL_SCOPES: [&str; 3] = ["chat", "knowledge:read", "knowledge:write"];
 
 /// The name the config block gives the server. Short, because it prefixes every
 /// tool name a model sees.
@@ -892,14 +892,14 @@ async fn require_mcp_surface(ctx: &KnaixContext, base: &str) -> Result<()> {
 
 /// Mint a `kvk_` token. Same shape as a control-plane key so the node's guard,
 /// which checks the prefix before anything else, treats it identically.
-fn mint_token() -> String {
+pub(crate) fn mint_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes).expect("failed to read OS randomness");
     format!("{}{}", TOKEN_PREFIX, crate::fs_util::hex_encode(&bytes))
 }
 
 /// A v4-shaped id for the key row, which the node's credential route validates.
-fn new_key_id() -> String {
+pub(crate) fn new_key_id() -> String {
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).expect("failed to read OS randomness");
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -918,7 +918,7 @@ fn new_key_id() -> String {
 /// Digest a token the way the node does, so the two agree on what matches.
 /// Must stay byte-identical to `hashToken` on both the node and the control
 /// plane: this produces the digest they compare against.
-fn hash_token(token: &str) -> String {
+pub(crate) fn hash_token(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     crate::fs_util::hex_encode(&digest)
 }
@@ -950,6 +950,7 @@ pub(crate) async fn mint_and_install_local_key(
         label: label.to_string(),
         token_hash: hash_token(&token),
         scopes: LOCAL_SCOPES.iter().map(|s| (*s).to_string()).collect(),
+        expires_at: None,
     };
 
     let mut keys = if replace_all {
@@ -1001,7 +1002,7 @@ pub(crate) async fn revoke_local_key(
 /// it can ever send, and every later push it made -- including a revocation --
 /// would be discarded while it reported success. Staying in the counter's number
 /// space costs one extra round trip against loopback and cannot poison it.
-async fn sync_local_keys(
+pub(crate) async fn sync_local_keys(
     ctx: &KnaixContext,
     base: &str,
     instance_id: &str,
@@ -1036,11 +1037,15 @@ async fn push_keys(
     let wire_keys: Vec<Value> = keys
         .iter()
         .map(|k| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "id": k.id,
                 "token_hash": k.token_hash,
                 "scopes": k.scopes,
-            })
+            });
+            if let Some(exp) = &k.expires_at {
+                obj["expires_at"] = Value::String(exp.clone());
+            }
+            obj
         })
         .collect();
     let body = serde_json::json!({
@@ -1362,6 +1367,7 @@ mod tests {
             label: "mcp".to_string(),
             token_hash: hash_token("kvk_test"),
             scopes: LOCAL_SCOPES.iter().map(|s| (*s).to_string()).collect(),
+            expires_at: None,
         };
         sync_local_keys(
             &ctx,
@@ -1578,6 +1584,7 @@ mod tests {
             pid: None,
             data_dir: None,
             sandbox: None,
+            bind_host: None,
             model_url: None,
             model: None,
             remote_id: None,
