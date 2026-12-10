@@ -16,6 +16,7 @@ mod login;
 mod markdown;
 mod mcp;
 mod model_server;
+mod node_enroll;
 mod nodes;
 mod pool;
 mod project;
@@ -655,6 +656,12 @@ enum Commands {
         action: pool::PoolAction,
     },
 
+    /// Enroll and supervise self-hosted EC2, EKS, or Linux nodes non-interactively
+    Node {
+        #[clap(subcommand)]
+        action: node_enroll::NodeAction,
+    },
+
     /// Check everything a command needs, and say what to do about what is wrong
     Doctor {
         /// The node to diagnose (falls back to the default)
@@ -1198,7 +1205,10 @@ async fn main() -> std::process::ExitCode {
                 // running was being told to go and make an account.
                 let worth_pointing_local =
                     matches!(code, exit::Code::Unavailable | exit::Code::Auth)
-                        && !matches!(subcommand, "login" | "trace" | "device" | "up" | "whoami");
+                        && !matches!(
+                            subcommand,
+                            "login" | "trace" | "device" | "node" | "up" | "whoami"
+                        );
                 // The URL, not just the state: the container is machine-wide but
                 // the record addressing it is per-user, so a home that lost its
                 // record was pointed at `-n local`, which then refuses.
@@ -2401,6 +2411,7 @@ async fn run() -> Result<()> {
         },
         Commands::Device { action } => device::dispatch(&ctx, action).await?,
         Commands::Pool { action } => pool::dispatch(&ctx, action).await?,
+        Commands::Node { action } => node_enroll::dispatch(&ctx, action).await?,
         Commands::Up => {
             nodes::up(&ctx).await?;
         }
