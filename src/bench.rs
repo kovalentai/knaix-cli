@@ -158,7 +158,8 @@ pub async fn run(
     }
 
     let node = target.label();
-    let human = ctx.output_format != "json" && !ctx.quiet;
+    let is_json = ctx.output_format == "json";
+    let show_progress = !is_json && !ctx.quiet;
 
     // A run interrupted before cleanup leaves its document behind, where it
     // becomes part of the corpus and can be retrieved and cited in real
@@ -179,7 +180,7 @@ pub async fn run(
         match crate::selftest::list_documents_with_prefix(ctx, target, DOC_PREFIX).await {
             Ok(found) => found,
             Err(e) => {
-                if human {
+                if show_progress {
                     eprintln!(
                         "{} Could not check for documents left by an earlier run: {}",
                         "Warning:".yellow(),
@@ -192,7 +193,17 @@ pub async fn run(
     };
     if sweep {
         let removed = sweep_previous(ctx, target, &leftovers).await;
-        if human {
+        if is_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "node": node,
+                    "swept": removed,
+                }))?
+            );
+            return Ok(());
+        }
+        if show_progress {
             println!(
                 "{} Removed {} benchmark document(s) left by an earlier run.",
                 "Info:".blue(),
@@ -202,7 +213,7 @@ pub async fn run(
         if no_ingest || !leftovers.is_empty() {
             return Ok(());
         }
-    } else if !leftovers.is_empty() && human {
+    } else if !leftovers.is_empty() && show_progress {
         println!(
             "{} {} benchmark document(s) from an earlier run are on this node. They are\n      part of the corpus and can be cited in answers; clear them with {}.",
             "Warning:".yellow(),
@@ -211,7 +222,7 @@ pub async fn run(
         );
     }
 
-    if human {
+    if show_progress {
         println!(
             "\n{}",
             format!("Benchmark on node {node}").bold().underline()
@@ -222,7 +233,7 @@ pub async fn run(
         println!("  {runs} run(s) per phase. One generated document is ingested, then removed.\n");
     }
 
-    let pb = spinner(human);
+    let pb = spinner(show_progress);
 
     // Reach first: if the node cannot be reached at all, the failure should say
     // that rather than surfacing as a confusing ingest error.
@@ -261,23 +272,23 @@ pub async fn run(
                 // The node may have applied the write before failing the
                 // response, so this is "possibly there", not "not there".
                 ingested = Ingested::Uncertain(name);
-                cleanup(ctx, target, &ingested, keep, human).await;
+                cleanup(ctx, target, &ingested, keep, show_progress).await;
                 return Err(e).context("The benchmark document could not be ingested");
             }
         }
     };
 
-    let asked = match measure_answers(ctx, target, runs, &pb, human).await {
+    let asked = match measure_answers(ctx, target, runs, &pb, show_progress).await {
         Ok(asked) => asked,
         Err(e) => {
             pb.finish_and_clear();
-            cleanup(ctx, target, &ingested, keep, human).await;
+            cleanup(ctx, target, &ingested, keep, show_progress).await;
             return Err(e);
         }
     };
     pb.finish_and_clear();
 
-    cleanup(ctx, target, &ingested, keep, human).await;
+    cleanup(ctx, target, &ingested, keep, show_progress).await;
 
     let report = BenchReport {
         node,
@@ -298,10 +309,10 @@ pub async fn run(
         },
     };
 
-    if human {
-        print_report(&report);
-    } else {
+    if is_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_report(&report);
     }
 
     Ok(())

@@ -50,10 +50,10 @@ const SMALLEST_REAL_WEIGHTS: u64 = 1 << 20;
 /// llama-server's default too) is deliberately absent: a server there
 /// conflicts with the node and cannot be offered.
 const CANDIDATES: &[(&str, &str)] = &[
-    ("http://localhost:11434", "Ollama"),
-    ("http://localhost:1234", "LM Studio"),
-    ("http://localhost:8000", "vLLM"),
-    ("http://localhost:8081", "llama-server"),
+    ("http://127.0.0.1:11434", "Ollama"),
+    ("http://127.0.0.1:1234", "LM Studio"),
+    ("http://127.0.0.1:8000", "vLLM"),
+    ("http://127.0.0.1:8081", "llama-server"),
 ];
 
 /// Name a server by the port it answers on. Display only; nothing behaves
@@ -271,7 +271,7 @@ pub async fn discover(remembered: Option<String>) -> Vec<FoundServer> {
         .flatten()
         .is_some_and(|c| !c.devices.is_empty());
     for (url, label) in CANDIDATES {
-        let display_label = if *url == "http://localhost:8081" && pool_active {
+        let display_label = if *url == "http://127.0.0.1:8081" && pool_active {
             "Local LAN pool (llama-server)"
         } else {
             *label

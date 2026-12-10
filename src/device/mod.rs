@@ -60,7 +60,7 @@ pub enum DeviceAction {
         #[clap(long)]
         daemon: bool,
         /// Switch Tailscale to Kovalent's network without asking, if it is on another
-        #[clap(long)]
+        #[clap(short = 'y', long)]
         yes: bool,
     },
 
@@ -74,7 +74,7 @@ pub enum DeviceAction {
     /// Stop lending this machine and remove it from your account
     Leave {
         /// Do not ask for confirmation
-        #[clap(long)]
+        #[clap(short = 'y', long)]
         yes: bool,
         /// Also delete the downloaded llama.cpp build, the tensor cache and the logs
         #[clap(long)]
@@ -84,14 +84,14 @@ pub enum DeviceAction {
     /// Confirm the control plane's new ticket key after a rotation
     Rekey {
         /// Do not ask for confirmation
-        #[clap(long)]
+        #[clap(short = 'y', long)]
         yes: bool,
     },
 
     /// The gateway's log (every refused connection, with why) and rpc-server's output
     Logs {
         /// Number of lines to show from each log
-        #[clap(short = 'n', long, default_value = "50")]
+        #[clap(short = 'n', short_alias = 'l', long, default_value = "50")]
         lines: usize,
     },
 

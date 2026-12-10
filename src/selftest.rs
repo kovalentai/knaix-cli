@@ -277,20 +277,19 @@ pub async fn run(
     let node_uuid = &target.label();
     let all = questions()?;
     let questions = if quick { quick_subset(&all) } else { all };
-    // Quiet hides the spinner for the same reason JSON does: it is commentary,
-    // and the result prints either way.
-    let human = ctx.output_format != "json" && !ctx.quiet;
+    let is_json = ctx.output_format == "json";
+    let show_progress = !is_json && !ctx.quiet;
 
     // A run interrupted before cleanup leaves its corpus behind, and the next
     // run would then measure against two copies of every document. Report that
     // rather than assuming ownership of documents this run did not create.
     let leftovers = list_selftest_documents(ctx, target).await?;
     if sweep {
-        return sweep_previous(ctx, target, &leftovers, human).await;
+        return sweep_previous(ctx, target, &leftovers, !is_json).await;
     }
     // Not removed here: only this run's own uploads are, by the ids the node
     // gave it, so an earlier run's documents stay until they are swept.
-    if !leftovers.is_empty() && human {
+    if !leftovers.is_empty() && show_progress {
         println!(
             "{} {} self-test document(s) from an earlier run are on this node; clear them with {}.",
             "Info:".blue(),
@@ -300,7 +299,7 @@ pub async fn run(
     }
 
     let run_id = short_run_id();
-    if human {
+    if show_progress {
         println!(
             "\n{}",
             format!("Self-test on node {} (run {})", node_uuid, run_id)
@@ -315,7 +314,7 @@ pub async fn run(
         );
     }
 
-    let pb = spinner(human);
+    let pb = spinner(show_progress);
     pb.set_message("Ingesting the self-test corpus...");
 
     // Track ids as we go: a failure part-way through still has to clean up what
@@ -324,28 +323,28 @@ pub async fn run(
     let ingest = ingest_corpus(ctx, target, &run_id, &mut document_ids).await;
     if let Err(e) = ingest {
         pb.finish_and_clear();
-        cleanup(ctx, target, &document_ids, keep, human).await;
+        cleanup(ctx, target, &document_ids, keep, show_progress).await;
         return Err(e);
     }
 
-    let (outcomes, model) = match run_questions(ctx, target, &questions, &pb, human).await {
+    let (outcomes, model) = match run_questions(ctx, target, &questions, &pb, show_progress).await {
         Ok(o) => o,
         Err(e) => {
             pb.finish_and_clear();
-            cleanup(ctx, target, &document_ids, keep, human).await;
+            cleanup(ctx, target, &document_ids, keep, show_progress).await;
             return Err(e);
         }
     };
     pb.finish_and_clear();
 
-    cleanup(ctx, target, &document_ids, keep, human).await;
+    cleanup(ctx, target, &document_ids, keep, show_progress).await;
 
     let floors = Floors::for_target(target);
     let report = summarize(node_uuid, outcomes, model, floors, !quick);
-    if human {
-        print_report(&report, floors);
-    } else {
+    if is_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_report(&report, floors);
     }
 
     // A run that did not score the node cannot fail it either. The node still

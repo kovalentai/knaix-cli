@@ -1,4 +1,4 @@
-use crate::config::{load_config, load_stored_config, save_config};
+use crate::config::load_config;
 use crate::exit::{Code, WithCode};
 use anyhow::{anyhow, Context, Result};
 use axum::{
@@ -405,10 +405,11 @@ async fn handle_callback(
 /// Persists only the disk state plus the new session, so a KNAIX_API_URL set
 /// for this shell does not become the user's saved API URL.
 fn store_session(token: &str, username: &str) -> Result<()> {
-    let mut stored = load_stored_config();
-    stored.token = Some(token.to_string());
-    stored.username = Some(username.to_string());
-    save_config(&stored).context("Could not save the session")?;
+    crate::config::update_active_config(|profile| {
+        profile.token = Some(token.to_string());
+        profile.username = Some(username.to_string());
+    })
+    .context("Could not save the session")?;
 
     println!("{} Successfully logged in!", "✓".green());
     println!("  Welcome, {}", username.cyan());

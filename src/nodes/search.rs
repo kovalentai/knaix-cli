@@ -121,10 +121,12 @@ async fn search_remote(
     let mut matches = Vec::with_capacity(raw_matches.len());
     for (idx, item) in raw_matches.iter().enumerate() {
         let meta = &item["metadata"];
-        let source = meta["source"]
+        let source = meta["source"]["name"]
             .as_str()
+            .or_else(|| meta["source"].as_str())
             .or_else(|| meta["filename"].as_str())
             .or_else(|| meta["name"].as_str())
+            .or_else(|| item["source"]["name"].as_str())
             .unwrap_or("unknown source");
         let source = if source == NOTES_FILE {
             "your saved note (/remember)".to_string()
@@ -233,8 +235,9 @@ async fn search_local(
                     .enumerate()
                     .map(|(idx, item)| {
                         let meta = &item["metadata"];
-                        let raw_source = meta["source"]
+                        let raw_source = meta["source"]["name"]
                             .as_str()
+                            .or_else(|| meta["source"].as_str())
                             .or_else(|| meta["filename"].as_str())
                             .or_else(|| item["source"]["name"].as_str())
                             .unwrap_or("unknown source");

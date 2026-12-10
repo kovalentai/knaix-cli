@@ -48,6 +48,10 @@ pub async fn save_note(target: &Target, fact: &str) -> Result<PathBuf> {
     }
 
     file.write_all(entry.as_bytes()).await?;
+    // Tokio file writes run on a background blocking pool; flush before
+    // returning so an immediate metadata().len() + read sees all appended bytes.
+    file.flush().await?;
+    drop(file);
     Ok(file_path)
 }
 
@@ -79,7 +83,20 @@ pub async fn ingest_note(ctx: &KnaixContext, target: &Target, path: &Path) -> Re
             if resp.status().is_success() {
                 Ok(())
             } else {
-                Err(anyhow!("HTTP {}", resp.status()))
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let detail = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| {
+                        v["error"]
+                            .as_str()
+                            .or_else(|| v["message"].as_str())
+                            .map(str::to_string)
+                    });
+                match detail {
+                    Some(msg) if !msg.is_empty() => Err(anyhow!("HTTP {status} - {msg}")),
+                    _ => Err(anyhow!("HTTP {status}")),
+                }
             }
         }
         Target::Remote { uuid } => {

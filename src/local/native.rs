@@ -234,6 +234,12 @@ pub fn build_native_env(
         "LC_ALL",
         "SYSTEMROOT",
         "TEMP",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
     ] {
         if let Ok(val) = std::env::var(passthrough) {
             env.push((passthrough.into(), val));
@@ -256,7 +262,7 @@ pub fn build_native_env(
 }
 
 /// Spawn the native Node Runtime detached with stdout/stderr logged to
-/// `~/.knaix/local-native.log`, returning its OS process ID.
+/// `~/.knaix/local-native.log`, returning its OS process ID and active sandbox mode.
 pub fn spawn_native(
     layout: &NativeRuntimeLayout,
     port: u16,
@@ -265,14 +271,19 @@ pub fn spawn_native(
     model_url: Option<&str>,
     model: Option<&str>,
     generation_timeout_ms: u64,
-) -> Result<u32> {
+) -> Result<(u32, &'static str)> {
     let log_file_path = log_path();
     if let Some(parent) = log_file_path.parent() {
         create_private_dir(parent)?;
     }
-    let stdout_file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut log_opts = OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_opts.mode(0o600);
+    }
+    let stdout_file = log_opts
         .open(&log_file_path)
         .context("Could not open native runtime log file")?;
     let stderr_file = stdout_file.try_clone()?;
@@ -301,6 +312,7 @@ pub fn spawn_native(
         allow_remote_model_outbound,
     };
     let plan = crate::device::sandbox::choose_native_node_sandbox(&sandbox_paths, &env);
+    let sandbox_mode = plan.mode;
 
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args)
@@ -310,11 +322,18 @@ pub fn spawn_native(
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Detach into its own process group so the native daemon survives
+        // invoking SSH sessions, CI steps, or subshells that reap their group.
+        cmd.process_group(0);
+    }
 
     let child = cmd
         .spawn()
         .context("Failed to launch native Node Runtime process")?;
-    Ok(child.id())
+    Ok((child.id(), sandbox_mode))
 }
 
 /// Whether a recorded native local node PID is still alive.
@@ -359,17 +378,33 @@ pub fn stop_native_pid(_pid: u32) -> bool {
     false
 }
 
-/// Tail the last `lines` lines of `~/.knaix/local-native.log`.
+/// Tail the last `lines` lines of `~/.knaix/local-native.log` without loading
+/// arbitrarily large log files completely into memory.
 pub fn read_native_logs(lines: usize) -> Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_TAIL_BYTES: u64 = 1024 * 1024;
     let path = log_path();
     if !path.exists() {
         return Err(anyhow!(
             "No native local node logs found at {}. Start one with 'knaix local up'.",
             path.display()
-        ));
+        ))
+        .coded(Code::Precondition);
     }
-    let content = fs::read_to_string(&path).context("Could not read native runtime log file")?;
-    let all: Vec<String> = content.lines().map(str::to_string).collect();
+    let mut file = fs::File::open(&path).context("Could not read native runtime log file")?;
+    let len = file.metadata()?.len();
+    let start_pos = len.saturating_sub(MAX_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start_pos))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    let content = String::from_utf8_lossy(&buf);
+    let mut iter = content.lines();
+    if start_pos > 0 {
+        // Drop potentially partial first line when seeking mid-file.
+        let _ = iter.next();
+    }
+    let all: Vec<String> = iter.map(str::to_string).collect();
     let start = all.len().saturating_sub(lines);
     Ok(all[start..].to_vec())
 }
@@ -505,6 +540,7 @@ mod tests {
             container_runtime: None,
             pid: Some(std::process::id()),
             data_dir: Some(data.display().to_string()),
+            sandbox: Some("sandbox-exec".into()),
             model_url: None,
             model: None,
             remote_id: None,

@@ -260,6 +260,16 @@ pub async fn superseded_by(
     }
 }
 
+/// Delete a single document by ID without printing replacement commentary
+/// (used by `watch --prune`).
+pub(super) async fn delete_document_by_id(
+    ctx: &KnaixContext,
+    target: &Target,
+    id: &str,
+) -> Result<()> {
+    delete_document(ctx, target, id).await
+}
+
 /// Remove what the new copy replaced, now it is safely in.
 ///
 /// A failure here leaves a duplicate rather than a hole, which is the side to

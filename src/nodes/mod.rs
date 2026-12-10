@@ -55,8 +55,8 @@ use upload::stream_local_ingest_body;
 #[cfg(test)]
 use upload::upload_local;
 pub use upload::{
-    looks_like_url, plan_upload, report_plan, report_url_dry_run, upload, upload_single_file,
-    upload_url, validate_upload_url, UploadOptions, UploadPlan,
+    looks_like_url, plan_to_json, plan_upload, report_plan, report_url_dry_run, upload,
+    upload_single_file, upload_url, validate_upload_url, UploadOptions, UploadPlan,
 };
 pub use watch::{watch, WatchOptions};
 
@@ -286,6 +286,23 @@ impl KnaixContext {
         Self::with_flags(output_format, false, false)
     }
 
+    /// Build a runtime context, failing closed if `--context` / `KNAIX_CONTEXT`
+    /// names a nonexistent profile or if `KNAIX_CA_CERT` / `config.ca_cert`
+    /// cannot be loaded.
+    pub fn try_with_flags(output_format: String, quiet: bool, verbose: bool) -> Result<Self> {
+        let config = crate::config::try_load_config()?;
+        let client =
+            crate::fs_util::http_client(Duration::from_secs(30)).coded(Code::Precondition)?;
+
+        Ok(Self {
+            config,
+            client,
+            output_format,
+            quiet,
+            verbose,
+        })
+    }
+
     pub fn with_flags(output_format: String, quiet: bool, verbose: bool) -> Self {
         let config = load_config();
         let client = crate::fs_util::http_client(Duration::from_secs(30))
@@ -313,19 +330,18 @@ impl KnaixContext {
     /// Print progress or commentary: what a person watching wants and a script
     /// does not.
     ///
-    /// Only this is silenced. Results still print and errors still reach
-    /// stderr, because a quiet flag that could hide a failure would make every
-    /// script using it less safe than one that did not.
+    /// Silenced under `--quiet` and `-o json` so machine-readable stdout is
+    /// never corrupted by human status lines.
     pub fn info(&self, line: &str) {
-        if !self.quiet {
+        if !self.quiet && self.output_format != "json" {
             println!("{line}");
         }
     }
 
     /// Whether to draw progress bars and spinners. They are commentary too, and
-    /// on a pipe they are noise that no reader will ever redraw.
+    /// on a pipe or JSON run they are noise that no reader will ever redraw.
     pub fn show_progress(&self) -> bool {
-        !self.quiet
+        !self.quiet && self.output_format != "json"
     }
 
     /// A spinner that draws nothing when quiet.
@@ -925,23 +941,23 @@ async fn select_node(
     pb.finish_and_clear();
 
     if nodes.is_empty() {
-        println!(
+        ctx.info(&format!(
             "{} No hosted nodes yet. {} provisions one on your account; {} runs one on this machine with no account.",
             "Info:".blue(),
             crate::brand::cmd("up"),
             crate::brand::cmd("local up")
-        );
+        ));
         return Ok(None);
     }
 
     // Auto-select if only one node exists. Report the friendly name but return
     // the UUID, which is what every data route is keyed by.
     if nodes.len() == 1 {
-        println!(
+        ctx.info(&format!(
             "{} Auto-selected node: {}",
             "Info:".blue(),
             nodes[0].name.cyan()
-        );
+        ));
         return node_uuid(&nodes[0]).map(Some);
     }
 
@@ -1030,17 +1046,17 @@ pub async fn resolve_node_id(
         if let Ok(nodes) = fetch_nodes(ctx).await {
             match nodes.iter().find(|n| node_matches(n, def_id)) {
                 Some(node) if node.state == "running" => return node_uuid(node).map(Some),
-                Some(node) => println!(
+                Some(node) => ctx.info(&format!(
                     "{} Default node [{}] is {}, falling back to selection...",
                     "Info:".blue(),
                     def_id.cyan(),
                     node.state.yellow()
-                ),
-                None => println!(
+                )),
+                None => ctx.info(&format!(
                     "{} Default node [{}] no longer exists, falling back to selection...",
                     "Info:".blue(),
                     def_id.cyan()
-                ),
+                )),
             }
         }
     }

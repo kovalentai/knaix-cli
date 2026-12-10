@@ -24,7 +24,7 @@ pub enum ApiAction {
     /// Verify the node's /v1/me and /v1/models endpoints with a bearer key
     Test {
         /// The node to test (falls back to the default)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// API key to test (defaults to KNAIX_API_KEY / OPENAI_API_KEY, or mints one on local)
@@ -570,6 +570,7 @@ mod tests {
             container_runtime: None,
             pid: None,
             data_dir: None,
+            sandbox: None,
             model_url: None,
             model: None,
             remote_id: None,

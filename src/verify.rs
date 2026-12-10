@@ -195,11 +195,14 @@ fn tool_available(tool: &str) -> bool {
 /// name carries the pid and a nanosecond clock so repeated runs do not collide
 /// with themselves.
 pub(crate) fn staging_dir() -> Result<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("knaix-verify-{}-{nonce}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("knaix-verify-{}-{nonce}-{seq}", std::process::id()));
     std::fs::create_dir(&dir).context("Could not create a directory to stage the signature")?;
 
     #[cfg(unix)]
@@ -350,8 +353,17 @@ pub(crate) async fn run_checks(
         outcome: signature,
     });
 
+    let checksum_passed = matches!(checks[0].outcome, Outcome::Passed(_));
     let provenance = if tool_available(src.gh) {
-        gh_attestation_verify(src.gh, binary)
+        match gh_attestation_verify(src.gh, binary) {
+            Outcome::Skipped(msg) if !checksum_passed && msg.contains("does not publish") => {
+                Outcome::Failed(
+                    "no attestation found for this binary's digest (checksum did not match release)"
+                        .to_string(),
+                )
+            }
+            other => other,
+        }
     } else {
         Outcome::Skipped("the GitHub CLI is not installed, so provenance was not checked".into())
     };
@@ -419,7 +431,7 @@ async fn verify(
     let checks = run_checks(&binary, &version, &artifact, src).await?;
 
     if json {
-        let report = json_report(&binary, &version, &artifact, &checks);
+        let report = json_report(&binary, &version, &artifact, &checks, strict);
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print!("{}", text_report(&checks));
@@ -436,6 +448,7 @@ fn json_report(
     version: &str,
     artifact: &str,
     checks: &[Check],
+    strict: bool,
 ) -> serde_json::Value {
     serde_json::json!({
         "binary": binary.display().to_string(),
@@ -446,7 +459,7 @@ fn json_report(
             "status": c.outcome.word(),
             "detail": c.outcome.detail(),
         })).collect::<Vec<_>>(),
-        "verified": is_verified(checks, false),
+        "verified": is_verified(checks, strict),
     })
 }
 
@@ -774,7 +787,11 @@ mod tests {
 
     #[test]
     fn the_json_report_names_every_check_and_the_verdict() {
-        let report = json_report(Path::new("/bin/knaix"), "0.5.0", "knaix-x", &mixed());
+        let report = json_report(Path::new("/bin/knaix"), "0.5.0", "knaix-x", &mixed(), false);
+        assert_eq!(
+            json_report(Path::new("/bin/knaix"), "0.5.0", "knaix-x", &mixed(), true)["verified"],
+            false
+        );
         assert_eq!(
             report,
             serde_json::json!({

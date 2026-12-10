@@ -46,11 +46,9 @@ pub struct Entry {
     pub detail: Vec<String>,
 }
 
-fn path() -> PathBuf {
-    let mut p = crate::config::get_config_path();
-    p.pop();
-    p.push("diagnostics.jsonl");
-    p
+fn path() -> Option<PathBuf> {
+    let dir = crate::config::try_config_dir().ok()?;
+    Some(dir.join("diagnostics.jsonl"))
 }
 
 fn now() -> u64 {
@@ -69,7 +67,14 @@ fn append(entry: Entry) {
     let Ok(line) = serde_json::to_string(&entry) else {
         return;
     };
-    let path = path();
+    let Some(path) = path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.exists() && crate::fs_util::create_private_dir(parent).is_err() {
+            return;
+        }
+    }
 
     // One line, opened for append, written in a single call. Reading the file
     // and writing it back was losing entries: twelve commands failing at once
@@ -106,9 +111,13 @@ fn trim(path: &std::path::Path) {
         return;
     }
 
-    // Through a temp file and a rename, so a reader never sees a half-written
-    // ring. The same move config.rs makes for the saved session.
-    let tmp = path.with_extension("jsonl.tmp");
+    // Through a PID/timestamp-scoped temp file and rename so concurrent writers
+    // never race on the same `.tmp` path.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("jsonl.{}.{nanos}.tmp", std::process::id()));
     let kept = lines[lines.len() - RING..].join("\n");
 
     let mut options = std::fs::OpenOptions::new();
@@ -208,7 +217,10 @@ pub fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
 /// The entries on disk, oldest first. Unreadable lines are skipped rather than
 /// failing the read: a report is worth more than nothing.
 pub fn recent() -> Vec<Entry> {
-    std::fs::read_to_string(path())
+    let Some(p) = path() else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(p)
         .map(|s| {
             s.lines()
                 .filter_map(|l| serde_json::from_str::<Entry>(l).ok())
@@ -219,7 +231,10 @@ pub fn recent() -> Vec<Entry> {
 
 /// Forget everything recorded. The user's own material, so they can drop it.
 pub fn clear() -> std::io::Result<()> {
-    match std::fs::remove_file(path()) {
+    let Some(p) = path() else {
+        return Ok(());
+    };
+    match std::fs::remove_file(p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
     }

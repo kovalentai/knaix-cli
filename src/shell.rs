@@ -159,8 +159,9 @@ fn strip_block(contents: &str) -> String {
     out
 }
 
-/// Add the integration to the user's profile, after they agree to it.
-pub fn install(shell: InitShell) -> Result<()> {
+/// Add the integration to the user's profile, after they agree to it (or immediately with `--yes`).
+pub fn install(shell: InitShell, yes: bool) -> Result<()> {
+    use crate::exit::WithCode;
     use colored::*;
     use dialoguer::{theme::ColorfulTheme, Confirm};
     use std::io::IsTerminal;
@@ -191,24 +192,26 @@ pub fn install(shell: InitShell) -> Result<()> {
             .dimmed()
     );
 
-    // A prompt nobody can answer is not consent. Without a terminal, say what
-    // to do rather than assuming a yes.
-    if !std::io::stdin().is_terminal() {
-        println!(
-            "{} Not running interactively, so nothing was changed. Add the line above by hand, or run this again from a terminal.",
-            "Info:".cyan()
-        );
-        return Ok(());
-    }
+    // A prompt nobody can answer is not consent. Without a terminal, refuse
+    // with Code::Denied unless --yes was passed explicitly.
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(anyhow::anyhow!(
+                "Refusing to modify {} in a non-interactive shell without confirmation. Pass --yes to install in a script.",
+                path.display()
+            ))
+            .coded(crate::exit::Code::Denied);
+        }
 
-    let ok = Confirm::with_theme(&ColorfulTheme::default())
-        .with_prompt("Add it?")
-        .default(true)
-        .interact()?;
+        let ok = Confirm::with_theme(&ColorfulTheme::default())
+            .with_prompt("Add it?")
+            .default(true)
+            .interact()?;
 
-    if !ok {
-        println!("{} Left {} unchanged.", "Info:".cyan(), path.display());
-        return Ok(());
+        if !ok {
+            println!("{} Left {} unchanged.", "Info:".cyan(), path.display());
+            return Ok(());
+        }
     }
 
     // Back up before touching a file we did not write. Restoring a profile from
