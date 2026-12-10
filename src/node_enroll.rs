@@ -12,7 +12,7 @@ use crate::exit::{Code, WithCode};
 use crate::fs_util::{hex_encode, write_private};
 use crate::nodes::KnaixContext;
 use anyhow::{anyhow, Context, Result};
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use colored::*;
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
 use ring::hmac;
@@ -106,79 +106,7 @@ pub enum NodeAction {
     },
 
     /// Enroll this EC2 instance, EKS pod, or Linux host non-interactively
-    Enroll {
-        /// Read the enrollment token (kvne_...) from standard input
-        #[clap(long, conflicts_with = "token_file")]
-        token_stdin: bool,
-
-        /// Read the enrollment token (kvne_...) from a file (for example a Kubernetes Secret mount)
-        #[clap(long, value_name = "FILE", conflicts_with = "token_stdin")]
-        token_file: Option<PathBuf>,
-
-        /// Human-readable node name (defaults to the host's hostname)
-        #[clap(long)]
-        name: Option<String>,
-
-        /// Self-hosted runtime profile (ec2, eks, linux, or self-hosted)
-        #[clap(long, value_enum)]
-        runtime: Option<NodeRuntimeKind>,
-
-        /// Node Runtime HTTP port (default: 8080)
-        #[clap(long, default_value_t = 8080)]
-        port: u16,
-
-        /// Tailscale integration mode (auto, sidecar, or skip)
-        #[clap(long, value_enum, default_value_t = TailscaleEnrollMode::Auto)]
-        tailscale: TailscaleEnrollMode,
-
-        /// Explicit Tailscale IPv4 (100.64.0.0/10) to report on enrollment
-        #[clap(long, value_name = "IP")]
-        tailscale_ip: Option<String>,
-
-        /// MagicDNS hostname (*.ts.net) to report on enrollment
-        #[clap(long, value_name = "HOST")]
-        magic_dns: Option<String>,
-
-        /// Inference provider label (for example bedrock, ollama, openai, mock)
-        #[clap(long)]
-        provider: Option<String>,
-
-        /// Default model ID served by this node
-        #[clap(short = 'm', long, value_name = "NAME")]
-        model: Option<String>,
-
-        /// Cloud region label (for example us-west-2)
-        #[clap(long)]
-        region: Option<String>,
-
-        /// Kubernetes cluster name (for EKS deployments)
-        #[clap(long)]
-        cluster: Option<String>,
-
-        /// Key=value metadata label (repeatable)
-        #[clap(long = "label", value_name = "KEY=VAL")]
-        labels: Vec<String>,
-
-        /// Write 0600 KEY=VALUE runtime environment file (for systemd EnvironmentFile or initContainer)
-        #[clap(long, value_name = "FILE")]
-        write_env: Option<PathBuf>,
-
-        /// Control plane API URL override (defaults to active context / KNAIX_API_URL)
-        #[clap(long, value_name = "URL")]
-        api_url: Option<String>,
-
-        /// Succeed without re-enrolling if enrolled-node.json is already present (idempotent initContainer mode)
-        #[clap(long)]
-        if_not_enrolled: bool,
-
-        /// Stay running in the signed heartbeat loop after enrollment completes
-        #[clap(long)]
-        run: bool,
-
-        /// Heartbeat interval in seconds when --run is set (default: 30)
-        #[clap(long, default_value_t = 30, value_name = "SECS")]
-        heartbeat_interval: u64,
-    },
+    Enroll(Box<NodeEnrollArgs>),
 
     /// Run the per-node mesh-signed heartbeat loop (with clean SIGTERM deregistration)
     Run {
@@ -216,6 +144,81 @@ pub enum NodeAction {
         #[clap(short = 'y', long)]
         yes: bool,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct NodeEnrollArgs {
+    /// Read the enrollment token (kvne_...) from standard input
+    #[clap(long, conflicts_with = "token_file")]
+    pub token_stdin: bool,
+
+    /// Read the enrollment token (kvne_...) from a file (for example a Kubernetes Secret mount)
+    #[clap(long, value_name = "FILE", conflicts_with = "token_stdin")]
+    pub token_file: Option<PathBuf>,
+
+    /// Human-readable node name (defaults to the host's hostname)
+    #[clap(long)]
+    pub name: Option<String>,
+
+    /// Self-hosted runtime profile (ec2, eks, linux, or self-hosted)
+    #[clap(long, value_enum)]
+    pub runtime: Option<NodeRuntimeKind>,
+
+    /// Node Runtime HTTP port (default: 8080)
+    #[clap(long, default_value_t = 8080)]
+    pub port: u16,
+
+    /// Tailscale integration mode (auto, sidecar, or skip)
+    #[clap(long, value_enum, default_value_t = TailscaleEnrollMode::Auto)]
+    pub tailscale: TailscaleEnrollMode,
+
+    /// Explicit Tailscale IPv4 (100.64.0.0/10) to report on enrollment
+    #[clap(long, value_name = "IP")]
+    pub tailscale_ip: Option<String>,
+
+    /// MagicDNS hostname (*.ts.net) to report on enrollment
+    #[clap(long, value_name = "HOST")]
+    pub magic_dns: Option<String>,
+
+    /// Inference provider label (for example bedrock, ollama, openai, mock)
+    #[clap(long)]
+    pub provider: Option<String>,
+
+    /// Default model ID served by this node
+    #[clap(short = 'm', long, value_name = "NAME")]
+    pub model: Option<String>,
+
+    /// Cloud region label (for example us-west-2)
+    #[clap(long)]
+    pub region: Option<String>,
+
+    /// Kubernetes cluster name (for EKS deployments)
+    #[clap(long)]
+    pub cluster: Option<String>,
+
+    /// Key=value metadata label (repeatable)
+    #[clap(long = "label", value_name = "KEY=VAL")]
+    pub labels: Vec<String>,
+
+    /// Write 0600 KEY=VALUE runtime environment file (for systemd EnvironmentFile or initContainer)
+    #[clap(long, value_name = "FILE")]
+    pub write_env: Option<PathBuf>,
+
+    /// Control plane API URL override (defaults to active context / KNAIX_API_URL)
+    #[clap(long, value_name = "URL")]
+    pub api_url: Option<String>,
+
+    /// Succeed without re-enrolling if enrolled-node.json is already present (idempotent initContainer mode)
+    #[clap(long)]
+    pub if_not_enrolled: bool,
+
+    /// Stay running in the signed heartbeat loop after enrollment completes
+    #[clap(long)]
+    pub run: bool,
+
+    /// Heartbeat interval in seconds when --run is set (default: 30)
+    #[clap(long, default_value_t = 30, value_name = "SECS")]
+    pub heartbeat_interval: u64,
 }
 
 #[derive(Subcommand, Debug)]
@@ -450,49 +453,11 @@ async fn api_error(resp: reqwest::Response, prefix: &str) -> anyhow::Error {
 pub async fn dispatch(ctx: &KnaixContext, action: NodeAction) -> Result<()> {
     match action {
         NodeAction::Token { action } => dispatch_token(ctx, action).await,
-        NodeAction::Enroll {
-            token_stdin,
-            token_file,
-            name,
-            runtime,
-            port,
-            tailscale,
-            tailscale_ip,
-            magic_dns,
-            provider,
-            model,
-            region,
-            cluster,
-            labels,
-            write_env,
-            api_url,
-            if_not_enrolled,
-            run,
-            heartbeat_interval,
-        } => {
-            let state = enroll(
-                ctx,
-                EnrollOptions {
-                    token_stdin,
-                    token_file,
-                    name,
-                    runtime,
-                    port,
-                    tailscale,
-                    tailscale_ip,
-                    magic_dns,
-                    provider,
-                    model,
-                    region,
-                    cluster,
-                    labels,
-                    write_env,
-                    api_url,
-                    if_not_enrolled,
-                },
-            )
-            .await?;
-            if run {
+        NodeAction::Enroll(args) => {
+            let run_after = args.run;
+            let heartbeat_interval = args.heartbeat_interval;
+            let state = enroll(ctx, *args).await?;
+            if run_after {
                 run_heartbeat_loop(ctx, &state, false, heartbeat_interval, None, None, None)
                     .await?;
             }
@@ -715,26 +680,7 @@ async fn dispatch_token(ctx: &KnaixContext, action: NodeTokenAction) -> Result<(
     }
 }
 
-struct EnrollOptions {
-    token_stdin: bool,
-    token_file: Option<PathBuf>,
-    name: Option<String>,
-    runtime: Option<NodeRuntimeKind>,
-    port: u16,
-    tailscale: TailscaleEnrollMode,
-    tailscale_ip: Option<String>,
-    magic_dns: Option<String>,
-    provider: Option<String>,
-    model: Option<String>,
-    region: Option<String>,
-    cluster: Option<String>,
-    labels: Vec<String>,
-    write_env: Option<PathBuf>,
-    api_url: Option<String>,
-    if_not_enrolled: bool,
-}
-
-async fn enroll(ctx: &KnaixContext, opts: EnrollOptions) -> Result<EnrolledNodeState> {
+async fn enroll(ctx: &KnaixContext, opts: NodeEnrollArgs) -> Result<EnrolledNodeState> {
     if opts.if_not_enrolled {
         if let Some(existing) = load_state()? {
             if let Some(env_path) = opts.write_env {
