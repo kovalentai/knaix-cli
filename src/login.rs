@@ -487,6 +487,103 @@ async fn post_login(
 /// Sign in here in the terminal: username, a hidden password, and the
 /// authenticator code when the account has MFA on.
 ///
+/// Authenticate non-interactively by reading a session token from standard input.
+///
+/// Reading from stdin keeps the token out of `ps` process listings and shell
+/// history. The token is verified against `/api/auth/me` before persisting so
+/// expired or mistyped tokens fail closed immediately with exit code 3.
+pub async fn login_with_token_stdin(ctx: &crate::nodes::KnaixContext) -> Result<()> {
+    use std::io::Read;
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .context("Could not read token from standard input")?;
+    login_with_token(ctx, &raw).await
+}
+
+/// Verify `raw_token` against `/api/auth/me` and store it in the active context.
+pub(crate) async fn login_with_token(
+    ctx: &crate::nodes::KnaixContext,
+    raw_token: &str,
+) -> Result<()> {
+    let token = raw_token.trim().to_string();
+    if token.is_empty() {
+        return Err(anyhow!(
+            "No token received on standard input. Pipe a session token into 'knaix login --token-stdin'."
+        ))
+        .coded(Code::Usage);
+    }
+
+    let base = ctx.config.api_url.trim_end_matches('/');
+    let url = format!("{base}/api/auth/me");
+    let resp = ctx
+        .client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .with_context(|| format!("Could not reach the Kovalent API at {}", ctx.config.api_url))
+        .coded(Code::Unavailable)?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(anyhow!(
+            "Token was rejected by {} (HTTP {}).",
+            ctx.config.api_url,
+            status.as_u16()
+        ))
+        .coded(Code::Auth);
+    }
+    if !status.is_success() {
+        return Err(anyhow!(
+            "Could not verify token with {} (HTTP {}).",
+            ctx.config.api_url,
+            status.as_u16()
+        ))
+        .coded(Code::for_status(status.as_u16()));
+    }
+
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    let username = body
+        .pointer("/data/username")
+        .or_else(|| body.pointer("/user/username"))
+        .or_else(|| body.get("username"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("token-user")
+        .to_string();
+
+    crate::config::update_active_config(|profile| {
+        profile.token = Some(token);
+        profile.username = Some(username.clone());
+    })
+    .context("Could not save the session")?;
+    let active_context = crate::config::active_context_override()
+        .or_else(|| ctx.config.active_context.clone())
+        .unwrap_or_else(|| "default".to_string());
+
+    if ctx.output_format == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "loggedIn": true,
+                "username": username,
+                "context": active_context,
+                "apiUrl": ctx.config.api_url,
+            }))?
+        );
+    } else if !ctx.quiet {
+        println!(
+            "{} Logged in as {} (context: {}).",
+            "✓".green(),
+            username.cyan().bold(),
+            active_context.bold()
+        );
+    }
+    Ok(())
+}
+
 /// For a machine with no browser (a server, an SSH session), and for any
 /// dashboard that cannot serve the sign-in page, as the hosted one cannot
 /// during the invite-only Beta. The password goes only to the API's own
