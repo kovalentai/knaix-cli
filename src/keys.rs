@@ -860,6 +860,7 @@ mod tests {
     async fn local_usage_and_error_helpers_handle_responses_cleanly() {
         use crate::testing::fake_api;
 
+        let _home = crate::config::ScratchHome::new();
         let api = fake_api(vec![
             (
                 "POST /api/credentials/usage",
@@ -871,6 +872,11 @@ mod tests {
                 }),
             ),
             (
+                "GET /api/instances",
+                200,
+                json!({ "success": true, "data": [] }),
+            ),
+            (
                 "GET /err-json",
                 403,
                 json!({ "error": "forbidden by policy" }),
@@ -880,7 +886,10 @@ mod tests {
         ])
         .await;
 
-        let ctx = KnaixContext::new("text".into());
+        let mut ctx = KnaixContext::new("text".into());
+        ctx.config.api_url = api.url.clone();
+        ctx.config.token = Some("tok-test".into());
+        ctx.config.default_node_id = None;
         let usage = fetch_local_usage(&ctx, &api.url, "inst-1").await;
         assert_eq!(
             usage.get("k1").and_then(|v| v.as_deref()),
@@ -917,8 +926,7 @@ mod tests {
         assert!(e3.to_string().contains("HTTP 502"));
         assert_eq!(crate::exit::code_of(&e3), Code::for_status(502));
 
-        // No node configured -> Precondition.
-        let _home = crate::config::ScratchHome::new();
+        // Account has zero nodes and no local node -> Precondition.
         let err = resolve_required_target(&ctx, None).await.unwrap_err();
         assert_eq!(crate::exit::code_of(&err), Code::Precondition);
     }
