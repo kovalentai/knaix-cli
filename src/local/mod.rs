@@ -1570,7 +1570,13 @@ pub async fn health(json: bool, wait: bool, timeout_secs: u64) -> Result<()> {
         let healthy = match &node {
             Some(n) => {
                 let running = match n.engine {
+                    // On Unix we confirm the recorded PID is still alive before probing; on
+                    // Windows `device::runner::alive` is unsupported, so fall through to the
+                    // live HTTP `/health` check when a native record carries a PID.
+                    #[cfg(unix)]
                     LocalEngine::Native => native::is_native_running(n),
+                    #[cfg(not(unix))]
+                    LocalEngine::Native => n.pid.is_some(),
                     LocalEngine::Container => container_state().as_deref() == Some("running"),
                 };
                 if running {
