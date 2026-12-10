@@ -15,6 +15,7 @@ pub mod worker;
 
 use crate::device::hardware::{self, Backend};
 use crate::device::llama;
+use crate::exit::{Code, WithCode};
 use crate::nodes::KnaixContext;
 use crate::pool::coordinator::{build_router, EnrollResponse, SharedCoordinator};
 use crate::pool::crypto::{
@@ -27,9 +28,10 @@ use crate::pool::planner::{
     is_online, plan_pool, recommend_models, ModelSpec, GIB, WIFI_WARN_RTT_MS,
 };
 use crate::pool::state::{
-    load_coordinator, load_coordinator_key, load_worker, now_unix, remove_coordinator,
-    remove_worker, save_coordinator, save_coordinator_key, save_worker, CoordinatorState,
-    PairingWindow, WorkerState,
+    load_coordinator, load_coordinator_key, load_coordinator_pid, load_worker, now_unix,
+    remove_coordinator, remove_coordinator_pid, remove_worker, save_coordinator,
+    save_coordinator_key, save_coordinator_pid, save_worker, CoordinatorState, PairingWindow,
+    WorkerState,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::Subcommand;
@@ -136,7 +138,7 @@ pub enum PoolAction {
     /// Compute a placement plan and --tensor-split for a model across enrolled workers
     Plan {
         /// Model name or catalog id
-        #[clap(long, default_value = "llama-3.3-70b-q4")]
+        #[clap(short = 'm', long, default_value = "llama-3.3-70b-q4")]
         model: String,
 
         /// Model weight size in GiB (e.g. 42.5)
@@ -144,8 +146,8 @@ pub enum PoolAction {
         weights_gib: f64,
 
         /// Context window in tokens
-        #[clap(long, default_value_t = 8192)]
-        context: u64,
+        #[clap(long = "ctx-size", alias = "context-length", default_value_t = 8192)]
+        ctx_size: u64,
 
         /// Open live loopback KVRPC/1 forwarders for each chosen worker (Ctrl+C to stop)
         #[clap(long)]
@@ -208,9 +210,9 @@ pub async fn dispatch(ctx: &KnaixContext, action: PoolAction) -> Result<()> {
         PoolAction::Plan {
             model,
             weights_gib,
-            context,
+            ctx_size,
             bridge,
-        } => cmd_plan(&model, weights_gib, context, bridge, as_json).await,
+        } => cmd_plan(&model, weights_gib, ctx_size, bridge, as_json).await,
         PoolAction::Promote => cmd_promote(ctx, as_json),
         PoolAction::Leave { coordinator } => cmd_leave(coordinator, as_json).await,
     }
@@ -313,13 +315,14 @@ pub async fn cmd_init(
 
     let mut spawned_pid: Option<u32> = None;
     if daemon {
-        if let Some(old_pid) = state.daemon_pid {
+        if let Some(old_pid) = load_coordinator_pid()?.or(state.daemon_pid) {
             stop_pid(old_pid);
         }
         // Persist pairing token and listen_addr first so the detached child loads
         // the exact state without rotating the token printed to the caller.
         save_coordinator(&state)?;
-        let pid = spawn_coordinator_daemon()?;
+        let pid = spawn_coordinator_daemon(&state.listen_addr).await?;
+        save_coordinator_pid(pid)?;
         state.daemon_pid = Some(pid);
         spawned_pid = Some(pid);
     }
@@ -379,9 +382,7 @@ pub async fn cmd_init(
             eprintln!("Coordinator listening on http://{bind_addr} (Ctrl+C to stop)...");
         }
         axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            .with_graceful_shutdown(shutdown_signal())
             .await
             .context("Coordinator server exited with error")?;
     }
@@ -389,19 +390,41 @@ pub async fn cmd_init(
     Ok(())
 }
 
-async fn cmd_serve_existing() -> Result<()> {
-    cmd_serve_existing_until(async {
+/// Resolves on either SIGINT (`Ctrl+C`) or Unix SIGTERM so systemd, Kubernetes,
+/// and `knaix pool stop` shut down the coordinator and worker cleanly.
+pub(crate) async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
         let _ = tokio::signal::ctrl_c().await;
-    })
-    .await
+    }
+}
+
+async fn cmd_serve_existing() -> Result<()> {
+    cmd_serve_existing_until(shutdown_signal()).await
 }
 
 async fn cmd_serve_existing_until(
     stop: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let state = load_coordinator()?
-        .context("No local LAN pool initialized on this machine. Run 'knaix pool init' first.")?;
-    let bind_addr = parse_lan_endpoint(&state.listen_addr)?;
+        .context("No local LAN pool initialized on this machine. Run 'knaix pool init' first.")
+        .coded(Code::Precondition)?;
+    let bind_addr = parse_lan_endpoint(&state.listen_addr).coded(Code::Usage)?;
     let listener = TcpListener::bind(bind_addr)
         .await
         .context("Could not bind coordinator listener")?;
@@ -413,24 +436,58 @@ async fn cmd_serve_existing_until(
         .context("Coordinator server exited with an error")
 }
 
-fn spawn_coordinator_daemon() -> Result<u32> {
+async fn spawn_coordinator_daemon(listen_addr: &str) -> Result<u32> {
     let exe = std::env::current_exe().context("Could not locate knaix binary")?;
     let log_path = crate::pool::state::coordinator_log_path()?;
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut log_opts = std::fs::OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_opts.mode(0o600);
+    }
+    let log_file = log_opts
         .open(&log_path)
         .context("Could not open coordinator log file")?;
     let stderr_file = log_file.try_clone()?;
 
-    let child = std::process::Command::new(exe)
-        .args(["pool", "init", "--daemon-worker"])
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["pool", "init", "--daemon-worker"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log_file))
-        .stderr(std::process::Stdio::from(stderr_file))
+        .stderr(std::process::Stdio::from(stderr_file));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
         .spawn()
         .context("Failed to launch background pool coordinator")?;
-    Ok(child.id())
+    let pid = child.id();
+
+    // Wait briefly until the listener accepts `/health` so callers can enroll
+    // immediately and bind failures surface cleanly instead of failing later.
+    let health_url = format!("http://{listen_addr}/health");
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(250))
+        .build()
+    {
+        for _ in 0..30 {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(anyhow!(
+                    "Background pool coordinator exited immediately ({status}); check {}",
+                    log_path.display()
+                ))
+                .coded(Code::Precondition);
+            }
+            if matches!(client.get(&health_url).send().await, Ok(r) if r.status().is_success()) {
+                return Ok(pid);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    Ok(pid)
 }
 
 #[cfg(unix)]
@@ -462,9 +519,13 @@ fn stop_pid(pid: u32) -> bool {
 
 pub fn cmd_stop(as_json: bool) -> Result<()> {
     let mut state = load_coordinator()?
-        .context("No local LAN pool initialized on this machine. Run 'knaix pool init' first.")?;
-    let stopped_pid = state.daemon_pid.take();
+        .context("No local LAN pool initialized on this machine. Run 'knaix pool init' first.")
+        .coded(Code::Precondition)?;
+    let pid_from_file = load_coordinator_pid()?;
+    let stopped_pid = pid_from_file.or(state.daemon_pid.take());
+    state.daemon_pid = None;
     let was_running = stopped_pid.is_some_and(stop_pid);
+    let _ = remove_coordinator_pid();
     save_coordinator(&state)?;
 
     if as_json {
@@ -491,11 +552,13 @@ pub fn cmd_stop(as_json: bool) -> Result<()> {
 }
 
 pub fn cmd_pair(ttl_secs: i64, revoke: bool, as_json: bool) -> Result<()> {
-    let mut state = load_coordinator()?.ok_or_else(|| {
-        anyhow!(
-            "No local pool coordinator initialized on this machine. Run 'knaix pool init' first."
-        )
-    })?;
+    let mut state = load_coordinator()?
+        .ok_or_else(|| {
+            anyhow!(
+                "No local pool coordinator initialized on this machine. Run 'knaix pool init' first."
+            )
+        })
+        .coded(Code::Precondition)?;
 
     if revoke {
         state.pairing = None;
@@ -596,9 +659,16 @@ pub async fn cmd_join(
     if !res.status().is_success() {
         let status = res.status();
         let detail = res.text().await.unwrap_or_default();
+        let code = match status.as_u16() {
+            401 => Code::Auth,
+            403 => Code::Denied,
+            400 | 422 => Code::Usage,
+            _ => Code::for_status(status.as_u16()),
+        };
         return Err(anyhow!(
             "Coordinator rejected enrollment ({status}): {detail}"
-        ));
+        ))
+        .coded(code);
     }
 
     let enrolled: EnrollResponse = res
@@ -744,11 +814,14 @@ pub fn cmd_status(as_json: bool) -> Result<()> {
     let worker = load_worker()?;
     let now = now_unix();
 
+    let daemon_pid = load_coordinator_pid().ok().flatten();
     if as_json {
         let coord_json = coord.as_ref().map(|c| {
             let online: Vec<_> = c.devices.iter().filter(|d| is_online(d, now)).collect();
             let usable: u64 = online.iter().map(|d| d.usable_memory_bytes).sum();
             let pairing_open = c.pairing.as_ref().is_some_and(|p| p.exp >= now as i64);
+            let effective_pid = daemon_pid.or(c.daemon_pid);
+            let daemon_running = effective_pid.is_some_and(crate::device::runner::alive);
             json!({
                 "pool_id": c.pool_id,
                 "name": c.name,
@@ -759,6 +832,8 @@ pub fn cmd_status(as_json: bool) -> Result<()> {
                 "devices_online": online.len(),
                 "combined_usable_bytes": usable,
                 "pairing_open": pairing_open,
+                "daemon_running": daemon_running,
+                "daemon_pid": if daemon_running { effective_pid } else { None },
             })
         });
         let worker_json = worker.as_ref().map(|w| {
@@ -810,6 +885,12 @@ pub fn cmd_status(as_json: bool) -> Result<()> {
             usable as f64 / GIB as f64
         );
         println!("  Pairing:   {pairing_str}");
+        let effective_pid = daemon_pid.or(c.daemon_pid);
+        if let Some(pid) = effective_pid.filter(|p| crate::device::runner::alive(*p)) {
+            println!("  Daemon:    running (pid {pid})");
+        } else {
+            println!("  Daemon:    stopped");
+        }
     }
 
     if let Some(w) = worker {
@@ -1025,7 +1106,8 @@ pub async fn cmd_plan(
             "{}",
             plan.reason
                 .unwrap_or_else(|| "Pool plan is infeasible".into())
-        ));
+        ))
+        .coded(Code::Precondition);
     }
     let (rpc_arg, handles) = open_plan_forwarders(&state, &plan).await?;
     if as_json {
@@ -1044,7 +1126,7 @@ pub async fn cmd_plan(
             rpc_arg, plan.tensor_split
         );
     }
-    let _ = tokio::signal::ctrl_c().await;
+    shutdown_signal().await;
     for h in handles {
         h.abort();
     }
@@ -1128,6 +1210,13 @@ pub fn cmd_promote(ctx: &KnaixContext, as_json: bool) -> Result<()> {
 
 pub async fn cmd_leave(coordinator: bool, as_json: bool) -> Result<()> {
     if coordinator {
+        if let Some(pid) = load_coordinator_pid()
+            .ok()
+            .flatten()
+            .or_else(|| load_coordinator().ok().flatten().and_then(|c| c.daemon_pid))
+        {
+            stop_pid(pid);
+        }
         let removed = remove_coordinator()?;
         if as_json {
             println!(

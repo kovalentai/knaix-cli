@@ -74,20 +74,36 @@ pub async fn connect(daemon: bool, worker: bool) -> Result<()> {
         &saved,
         &client_id,
         RELAY_EVERY,
-        std::future::pending(),
+        crate::pool::shutdown_signal(),
     )
     .await
 }
 
 /// Stop relaying and mark the node offline in the account. The node keeps running.
 pub async fn disconnect() -> Result<()> {
+    disconnect_inner(false).await
+}
+
+/// Best-effort silent disconnect used during `knaix logout` so stdout (especially
+/// `-o json`) is never polluted with local-node status lines.
+pub async fn disconnect_quiet() -> Result<()> {
+    disconnect_inner(true).await
+}
+
+async fn disconnect_inner(quiet: bool) -> Result<()> {
     let node = match load() {
         Some(n) => n,
         None => {
-            println!("{} No local node on this machine.", "Info:".blue());
+            if !quiet {
+                println!("{} No local node on this machine.", "Info:".blue());
+            }
             return Ok(());
         }
     };
+
+    if quiet && node.relay_pid.is_none() && node.remote_id.is_none() {
+        return Ok(());
+    }
 
     if let Some(pid) = node.relay_pid {
         let _ = Command::new("kill").arg(pid.to_string()).status();
@@ -108,7 +124,9 @@ pub async fn disconnect() -> Result<()> {
     cleared.remote_id = None;
     cleared.relay_pid = None;
     let _ = save(&cleared);
-    println!("{} Local node disconnected from your account.", "✓".green());
+    if !quiet {
+        println!("{} Local node disconnected from your account.", "✓".green());
+    }
     Ok(())
 }
 
@@ -245,12 +263,35 @@ pub(super) fn new_log_lines(node: &LocalNode, since: &mut Option<u64>) -> Vec<St
         .map(|d| d.as_secs())
         .unwrap_or(0);
     if node.engine == LocalEngine::Native {
-        let lines = if since.is_none() {
-            native::read_native_logs(30).unwrap_or_default()
-        } else {
-            Vec::new()
+        use std::io::{Read, Seek, SeekFrom};
+        let path = native::log_path();
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return Vec::new();
         };
-        *since = Some(now);
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let lines = match *since {
+            None => native::read_native_logs(30).unwrap_or_default(),
+            Some(prev_offset) => {
+                // When the log was truncated/rotated, start from 0; otherwise read newly appended bytes.
+                let start = if len < prev_offset { 0 } else { prev_offset };
+                if start >= len {
+                    Vec::new()
+                } else {
+                    let mut buf = Vec::new();
+                    if file.seek(SeekFrom::Start(start)).is_ok()
+                        && file.read_to_end(&mut buf).is_ok()
+                    {
+                        String::from_utf8_lossy(&buf)
+                            .lines()
+                            .map(str::to_string)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }
+        };
+        *since = Some(len);
         return lines;
     }
     let out = match *since {

@@ -1,10 +1,44 @@
-use anyhow::{Context, Result};
+use crate::exit::{Code, WithCode};
+use anyhow::{anyhow, Context, Result};
 use home::home_dir;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// Process-wide context name override set by global `--context`.
+static CLI_CONTEXT_OVERRIDE: OnceLock<String> = OnceLock::new();
+
+/// Process-wide config directory override set by global `--config-dir`.
+static CLI_CONFIG_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Record a CLI `--context` flag for this invocation.
+pub fn set_context_override(name: String) {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        let _ = CLI_CONTEXT_OVERRIDE.set(trimmed.to_string());
+    }
+}
+
+/// Record a CLI `--config-dir` flag for this invocation.
+pub fn set_config_dir_override(dir: PathBuf) {
+    if !dir.as_os_str().is_empty() {
+        let _ = CLI_CONFIG_DIR_OVERRIDE.set(dir);
+    }
+}
+
+/// Return the effective context override (`--context` beats `KNAIX_CONTEXT`).
+pub fn active_context_override() -> Option<String> {
+    if let Some(cli) = CLI_CONTEXT_OVERRIDE.get() {
+        return Some(cli.clone());
+    }
+    env::var("KNAIX_CONTEXT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
 /// A named environment profile managed by `knaix context`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -110,7 +144,7 @@ impl ScratchHome {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("knaix-home-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("could not create a scratch home");
+        fs::create_dir_all(dir.join(".knaix")).expect("could not create a scratch home");
         TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.clone()));
         ScratchHome(dir)
     }
@@ -139,15 +173,36 @@ pub(crate) fn in_scratch_home() -> bool {
     TEST_HOME.with(|h| h.borrow().is_some())
 }
 
-/// Returns the full path to the .knaix/config.json file.
-pub fn get_config_path() -> PathBuf {
-    let mut path = home().expect("Could not find home directory");
-    path.push(".knaix");
-    if !path.exists() {
-        crate::fs_util::create_private_dir(&path).expect("Could not create config directory");
+/// Resolve the `.knaix` configuration directory without creating it on disk.
+///
+/// Honors `--config-dir`, then `KNAIX_CONFIG_DIR`, then `$HOME/.knaix`
+/// (except under unit-test `ScratchHome`, which always stays isolated).
+pub fn try_config_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(h) = TEST_HOME.with(|h| h.borrow().clone()) {
+        return Ok(h.join(".knaix"));
     }
-    path.push("config.json");
-    path
+    if let Some(cli_dir) = CLI_CONFIG_DIR_OVERRIDE.get() {
+        return Ok(cli_dir.clone());
+    }
+    if let Some(raw) = env::var_os("KNAIX_CONFIG_DIR") {
+        if !raw.is_empty() {
+            return Ok(PathBuf::from(raw));
+        }
+    }
+    let home = home()
+        .ok_or_else(|| anyhow!("Could not find home directory. Set HOME or KNAIX_CONFIG_DIR."))?;
+    Ok(home.join(".knaix"))
+}
+
+/// Resolve the `config.json` path without panicking or creating directories.
+pub fn try_get_config_path() -> Result<PathBuf> {
+    Ok(try_config_dir()?.join("config.json"))
+}
+
+/// Returns the full path to the `.knaix/config.json` file without mutating the filesystem.
+pub fn get_config_path() -> PathBuf {
+    try_get_config_path().unwrap_or_else(|_| PathBuf::from(".knaix").join("config.json"))
 }
 
 /// Loads the config from disk without environment overrides, returning an
@@ -156,7 +211,7 @@ pub fn get_config_path() -> PathBuf {
 /// Background writers (such as the daily update check) use this so they never
 /// overwrite a damaged config file with defaults.
 pub fn try_load_stored_config() -> Result<Config> {
-    let path = get_config_path();
+    let path = try_get_config_path()?;
     let mut config = if path.exists() {
         let content = fs::read_to_string(&path)
             .with_context(|| format!("Could not read {}", path.display()))?;
@@ -193,26 +248,33 @@ pub fn load_stored_config() -> Config {
     }
 }
 
-/// Loads the effective config: what is on disk, with environment overrides
-/// applied on top. Use this for reading; never save the result.
-pub fn load_config() -> Config {
+/// Loads the effective config and fails closed if `--context` / `KNAIX_CONTEXT`
+/// names a context that does not exist.
+pub fn try_load_config() -> Result<Config> {
     let mut config = load_stored_config();
 
-    if let Ok(env_ctx) = env::var("KNAIX_CONTEXT") {
-        let trimmed = env_ctx.trim();
-        if !trimmed.is_empty() {
-            if let Some(profile) = config.contexts.get(trimmed).cloned() {
-                config.apply_profile(&profile);
-                config.active_context = Some(trimmed.to_string());
-            }
-        }
+    if let Some(ctx_name) = active_context_override() {
+        let Some(profile) = config.contexts.get(&ctx_name).cloned() else {
+            return Err(anyhow!(
+                "No context named '{ctx_name}'. Run 'knaix context list' to see saved contexts."
+            ))
+            .coded(Code::NotFound);
+        };
+        config.apply_profile(&profile);
+        config.active_context = Some(ctx_name);
     }
 
     if let Ok(env_url) = env::var("KNAIX_API_URL") {
-        config.api_url = env_url;
+        let trimmed = env_url.trim();
+        if !trimmed.is_empty() {
+            config.api_url = trimmed.to_string();
+        }
     }
     if let Ok(env_token) = env::var("KNAIX_TOKEN") {
-        config.token = Some(env_token);
+        let trimmed = env_token.trim();
+        if !trimmed.is_empty() {
+            config.token = Some(trimmed.to_string());
+        }
     }
     if let Ok(env_ca) = env::var("KNAIX_CA_CERT") {
         let trimmed = env_ca.trim();
@@ -221,12 +283,90 @@ pub fn load_config() -> Config {
         }
     }
 
-    config
+    Ok(config)
+}
+
+/// Loads the effective config: what is on disk, with environment overrides
+/// applied on top. Use this for reading; never save the result.
+pub fn load_config() -> Config {
+    match try_load_config() {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            // Non-fallible callers (such as redaction) fall back to stored config
+            // plus non-context env vars; command entrypoints use `try_load_config()`.
+            let mut config = load_stored_config();
+            if let Ok(env_url) = env::var("KNAIX_API_URL") {
+                let trimmed = env_url.trim();
+                if !trimmed.is_empty() {
+                    config.api_url = trimmed.to_string();
+                }
+            }
+            if let Ok(env_token) = env::var("KNAIX_TOKEN") {
+                let trimmed = env_token.trim();
+                if !trimmed.is_empty() {
+                    config.token = Some(trimmed.to_string());
+                }
+            }
+            if let Ok(env_ca) = env::var("KNAIX_CA_CERT") {
+                let trimmed = env_ca.trim();
+                if !trimmed.is_empty() {
+                    config.ca_cert = Some(trimmed.to_string());
+                }
+            }
+            config
+        }
+    }
+}
+
+/// Mutate the targeted context profile and persist atomically.
+///
+/// When `--context` or `KNAIX_CONTEXT` is set, mutations target that saved
+/// context profile without corrupting the disk's default/active context.
+/// When no override is set, mutations update the top-level fields and keep
+/// `contexts[active_context]` synchronized.
+pub fn update_active_config<F>(mutate: F) -> Result<ContextProfile>
+where
+    F: FnOnce(&mut ContextProfile),
+{
+    let mut stored = load_stored_config();
+    if let Some(ctx_name) = active_context_override() {
+        let Some(existing) = stored.contexts.get(&ctx_name).cloned() else {
+            return Err(anyhow!(
+                "No context named '{ctx_name}'. Run 'knaix context list' to see saved contexts."
+            ))
+            .coded(Code::NotFound);
+        };
+        let mut profile = existing;
+        mutate(&mut profile);
+        stored.contexts.insert(ctx_name.clone(), profile.clone());
+        if stored.active_context.as_deref() == Some(ctx_name.as_str()) {
+            stored.apply_profile(&profile);
+        }
+        save_config(&stored)?;
+        return Ok(profile);
+    }
+
+    let mut profile = stored.snapshot_active();
+    mutate(&mut profile);
+    stored.apply_profile(&profile);
+    if let Some(active) = stored.active_context.clone() {
+        if stored.contexts.contains_key(&active) {
+            stored.contexts.insert(active, profile.clone());
+        }
+    }
+    save_config(&stored)?;
+    Ok(profile)
 }
 
 /// Saves the config to disk atomically using a unique owner-only temp file + rename.
 pub fn save_config(config: &Config) -> Result<()> {
-    let target_path = get_config_path();
+    let target_path = try_get_config_path()?;
+    if let Some(parent) = target_path.parent() {
+        if !parent.exists() {
+            crate::fs_util::create_private_dir(parent)
+                .with_context(|| format!("Could not create {}", parent.display()))?;
+        }
+    }
     let content = serde_json::to_string_pretty(config).context("Could not serialize config")?;
     crate::fs_util::write_private(&target_path, content.as_bytes())
 }
@@ -281,5 +421,33 @@ mod tests {
         let fallback = load_stored_config();
         assert_eq!(fallback.api_url, default_api_url());
         assert!(fallback.token.is_none());
+    }
+
+    #[test]
+    fn update_active_config_syncs_named_active_context_and_default() {
+        let _home = ScratchHome::new();
+        let mut cfg = Config {
+            api_url: "https://prod.example.test".into(),
+            active_context: Some("prod".into()),
+            ..Config::default()
+        };
+        cfg.contexts.insert("prod".into(), cfg.snapshot_active());
+        save_config(&cfg).unwrap();
+
+        let updated = update_active_config(|profile| {
+            profile.token = Some("tok-prod".into());
+            profile.default_node_id = Some("node-1".into());
+        })
+        .unwrap();
+        assert_eq!(updated.token.as_deref(), Some("tok-prod"));
+        assert_eq!(updated.default_node_id.as_deref(), Some("node-1"));
+
+        let reloaded = load_stored_config();
+        assert_eq!(reloaded.token.as_deref(), Some("tok-prod"));
+        assert_eq!(reloaded.contexts["prod"].token.as_deref(), Some("tok-prod"));
+        assert_eq!(
+            reloaded.contexts["prod"].default_node_id.as_deref(),
+            Some("node-1")
+        );
     }
 }

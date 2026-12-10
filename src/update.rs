@@ -24,10 +24,10 @@ const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 /// it needs a way to turn off for air-gapped installs, CI, and anyone who
 /// simply does not want it.
 fn update_check_disabled() -> bool {
-    matches!(
-        std::env::var("KNAIX_NO_UPDATE_CHECK").as_deref(),
-        Ok("1") | Ok("true")
-    )
+    std::env::var("KNAIX_NO_UPDATE_CHECK")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
 }
 
 pub async fn check_for_update_async() {
@@ -199,6 +199,13 @@ fn upgrade_command_for(exe: Option<&Path>) -> &'static str {
 }
 
 pub fn print_update_banner() {
+    use std::io::IsTerminal;
+    // Never write update banners when stderr is not a terminal, and always use
+    // stderr so stdout pipes (`eval "$(knaix api --shell)"`, `knaix cat`, `-o json`)
+    // are never corrupted.
+    if !std::io::stderr().is_terminal() {
+        return;
+    }
     let Some(latest) = newer_version_available() else {
         return;
     };
@@ -206,15 +213,15 @@ pub fn print_update_banner() {
     let current = env!("CARGO_PKG_VERSION");
     let exe = std::env::current_exe().ok();
     let border = "─".repeat(50);
-    println!("\n{}", border.dimmed());
-    println!(
+    eprintln!("\n{}", border.dimmed());
+    eprintln!(
         "{} {} (current: {})",
         "Info: A new version of Knaix CLI is available:".blue(),
         latest.green().bold(),
         current.dimmed()
     );
-    println!("Run: {}", upgrade_command_for(exe.as_deref()).cyan());
-    println!("{}\n", border.dimmed());
+    eprintln!("Run: {}", upgrade_command_for(exe.as_deref()).cyan());
+    eprintln!("{}\n", border.dimmed());
 }
 
 /// Remove a stale `.old` binary left behind by a Windows self-update.

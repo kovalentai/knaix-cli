@@ -527,6 +527,40 @@ pub(super) fn file_name_of(path: &Path) -> String {
         .to_string()
 }
 
+/// Serialize a dry-run upload plan as machine-readable JSON for `-o json`.
+pub fn plan_to_json(plan: &UploadPlan, raw: &str) -> serde_json::Value {
+    let base = Path::new(raw);
+    let files: Vec<String> = plan
+        .queue
+        .iter()
+        .map(|p| {
+            if plan.single_file.is_some() {
+                p.display().to_string()
+            } else {
+                p.strip_prefix(base).unwrap_or(p).display().to_string()
+            }
+        })
+        .collect();
+    let skipped: Vec<serde_json::Value> = plan
+        .summary
+        .skipped
+        .iter()
+        .map(|(p, reason)| {
+            let rel = Path::new(p).strip_prefix(base).unwrap_or(Path::new(p));
+            serde_json::json!({
+                "path": rel.display().to_string(),
+                "reason": reason.describe(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "target": raw,
+        "wouldIngest": files,
+        "prunedDirs": plan.summary.pruned_dirs,
+        "skipped": skipped,
+    })
+}
+
 pub(super) fn report_dry_run(queue: &[PathBuf], summary: &UploadSummary, base: &Path) {
     println!(
         "\n{}",
@@ -893,5 +927,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("No extractable text"));
+    }
+
+    #[test]
+    fn plan_to_json_covers_single_file_and_directory_skips() {
+        let single = UploadPlan {
+            queue: vec![PathBuf::from("/tmp/a.md")],
+            summary: UploadSummary::default(),
+            single_file: Some("a.md".into()),
+        };
+        let single_json = plan_to_json(&single, "/tmp/a.md");
+        assert_eq!(single_json["wouldIngest"][0], "/tmp/a.md");
+
+        let mut summary = UploadSummary::default();
+        summary
+            .skipped
+            .push(("/tmp/docs/.env".into(), SkipReason::SensitiveFile));
+        summary.pruned_dirs.push("node_modules".into());
+        let dir_plan = UploadPlan {
+            queue: vec![PathBuf::from("/tmp/docs/travel.md")],
+            summary,
+            single_file: None,
+        };
+        let dir_json = plan_to_json(&dir_plan, "/tmp/docs");
+        assert_eq!(dir_json["wouldIngest"][0], "travel.md");
+        assert_eq!(dir_json["skipped"][0]["path"], ".env");
+        assert_eq!(dir_json["prunedDirs"][0], "node_modules");
     }
 }

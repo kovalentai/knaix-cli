@@ -10,7 +10,9 @@
 use crate::pool::crypto::{hmac_verify, random_token, sha256_hex};
 use crate::pool::net::parse_lan_endpoint;
 use crate::pool::planner::{parse_build_number, MIN_SAFE_LLAMA_BUILD};
-use crate::pool::state::{now_unix, save_coordinator, CoordinatorState, PoolDevice};
+use crate::pool::state::{
+    load_coordinator, now_unix, save_coordinator, CoordinatorState, PoolDevice,
+};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -34,8 +36,32 @@ impl SharedCoordinator {
         })
     }
 
-    fn persist_locked(&self, state: &CoordinatorState) {
-        if self.persist {
+    /// Reconcile fields that external CLI invocations (`pool pair`,
+    /// `pool pair --revoke`, `pool init`, `pool stop`, `pool leave`) update on
+    /// disk so a long-lived daemon never uses a stale pairing secret, resurrects
+    /// a revoked window, or overwrites `daemon_pid`.
+    ///
+    /// Returns `false` when `persist` is enabled and `coordinator.json` has been
+    /// removed from disk (`knaix pool leave --coordinator`).
+    fn sync_external_fields_locked(&self, state: &mut CoordinatorState) -> bool {
+        if !self.persist {
+            return true;
+        }
+        match load_coordinator() {
+            Ok(Some(disk)) => {
+                state.pairing = disk.pairing;
+                state.daemon_pid = disk.daemon_pid;
+                state.name = disk.name;
+                state.listen_addr = disk.listen_addr;
+                true
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
+    fn persist_locked(&self, state: &mut CoordinatorState) {
+        if self.persist && self.sync_external_fields_locked(state) {
             let _ = save_coordinator(state);
         }
     }
@@ -79,7 +105,7 @@ pub fn build_router(shared: Arc<SharedCoordinator>) -> Router {
 }
 
 async fn health(State(shared): State<Arc<SharedCoordinator>>) -> (StatusCode, Json<Value>) {
-    let st = shared.state.lock().unwrap();
+    let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     (
         StatusCode::OK,
         Json(json!({
@@ -135,7 +161,13 @@ async fn enroll(
     }
 
     let now = now_unix();
-    let mut st = shared.state.lock().unwrap();
+    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !shared.sync_external_fields_locked(&mut st) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Local pool coordinator state was removed" })),
+        );
+    }
     let pairing = match &st.pairing {
         Some(p) if p.exp >= now as i64 => p,
         _ => {
@@ -192,7 +224,7 @@ async fn enroll(
     st.plan_version += 1;
     let pool_id = st.pool_id.clone();
     let coord_build = st.coord_build.clone();
-    shared.persist_locked(&st);
+    shared.persist_locked(&mut st);
 
     (
         StatusCode::CREATED,
@@ -247,7 +279,7 @@ async fn heartbeat(
     }
 
     let now = now_unix();
-    let mut st = shared.state.lock().unwrap();
+    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     let coord_build = st.coord_build.clone();
 
     let Some(dev) = st.devices.iter_mut().find(|d| d.token_hash == hash) else {
@@ -279,7 +311,7 @@ async fn heartbeat(
         ));
     }
 
-    shared.persist_locked(&st);
+    shared.persist_locked(&mut st);
     (
         StatusCode::OK,
         Json(json!({ "ok": true, "warnings": warnings })),
@@ -301,7 +333,7 @@ async fn remove_device(
         }
     };
 
-    let mut st = shared.state.lock().unwrap();
+    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     let idx = st
         .devices
         .iter()
@@ -311,7 +343,7 @@ async fn remove_device(
         Some(i) => {
             st.devices.remove(i);
             st.plan_version += 1;
-            shared.persist_locked(&st);
+            shared.persist_locked(&mut st);
             (StatusCode::OK, Json(json!({ "removed": true })))
         }
         None => (
@@ -577,5 +609,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(closed.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn sync_external_fields_picks_up_disk_revoke_and_removal() {
+        let _guard = crate::pool::state::POOL_ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!("knaix-coord-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("KNAIX_POOL_DIR", &tmp);
+
+        let mut initial = CoordinatorState {
+            pool_id: "pool-sync".into(),
+            name: "sync-test".into(),
+            listen_addr: "127.0.0.1:50055".into(),
+            key_id: "k1".into(),
+            public_pem: "PEM".into(),
+            coord_build: "11669-620d222".into(),
+            plan_version: 1,
+            pairing: Some(crate::pool::state::PairingWindow {
+                secret: "a".repeat(64),
+                exp: now_unix() as i64 + 600,
+            }),
+            devices: vec![],
+            daemon_pid: None,
+            created_at: now_unix(),
+        };
+        save_coordinator(&initial).unwrap();
+        let shared = SharedCoordinator::new(initial.clone(), true);
+
+        // External revoke + PID write on disk must sync into daemon memory and
+        // never be overwritten by persist_locked.
+        initial.pairing = None;
+        initial.daemon_pid = Some(99999);
+        save_coordinator(&initial).unwrap();
+
+        {
+            let mut st = shared.state.lock().unwrap();
+            assert!(shared.sync_external_fields_locked(&mut st));
+            assert!(st.pairing.is_none());
+            assert_eq!(st.daemon_pid, Some(99999));
+            shared.persist_locked(&mut st);
+        }
+        let disk = load_coordinator().unwrap().unwrap();
+        assert!(disk.pairing.is_none());
+        assert_eq!(disk.daemon_pid, Some(99999));
+
+        // Removing coordinator.json stops persist_locked from recreating it.
+        crate::pool::state::remove_coordinator().unwrap();
+        {
+            let mut st = shared.state.lock().unwrap();
+            assert!(!shared.sync_external_fields_locked(&mut st));
+            shared.persist_locked(&mut st);
+        }
+        assert!(load_coordinator().unwrap().is_none());
+
+        std::env::remove_var("KNAIX_POOL_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

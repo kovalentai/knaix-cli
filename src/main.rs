@@ -73,13 +73,28 @@ fn local_node_remedy(subcommand: &str) -> String {
     }
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
+impl OutputFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        }
+    }
+}
+
 #[derive(Parser)]
 #[clap(name = "knaix")]
 #[clap(about = "The Kovalent command line: ingest documents into a private AI node and ask questions of them, locally or hosted", long_about = None)]
 struct Cli {
     /// Output format (text or json)
-    #[clap(short = 'o', long = "output", default_value = "text", global = true)]
-    pub output: String,
+    #[clap(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Text, global = true)]
+    pub output: OutputFormat,
 
     /// Suppress progress and commentary; results and errors still print
     #[clap(short = 'q', long, global = true, conflicts_with = "verbose")]
@@ -88,6 +103,18 @@ struct Cli {
     /// Show engineering detail (endpoints, checksums, timings) on stderr
     #[clap(long, global = true)]
     pub verbose: bool,
+
+    /// Override the active named context for this invocation (also KNAIX_CONTEXT)
+    #[clap(long, global = true, value_name = "NAME")]
+    pub context: Option<String>,
+
+    /// Override the config/state directory instead of ~/.knaix (also KNAIX_CONFIG_DIR)
+    #[clap(long, global = true, value_name = "DIR")]
+    pub config_dir: Option<std::path::PathBuf>,
+
+    /// Ignore any .knaix.toml project file in this directory or above
+    #[clap(long, global = true)]
+    pub no_project: bool,
 
     /// Print version information
     #[clap(short = 'v', short_alias = 'V', long)]
@@ -106,7 +133,7 @@ enum Commands {
         source: Option<String>,
 
         /// The node to use (defaults to local, starting it if needed)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// Ask this question right after ingestion instead of prompting
@@ -178,7 +205,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node to list, as a flag for symmetry with chat and upload
-        #[clap(short = 'n', long = "node-id", conflicts_with = "NODE_ID")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "NODE_ID"
+        )]
         node: Option<String>,
 
         /// List your hosted nodes, whatever the default node is
@@ -199,7 +231,7 @@ enum Commands {
     /// Write a .knaix.toml so this repo remembers its node and what to ingest
     Init {
         /// The node commands in this repo should address
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// Only ingest files matching these glob patterns (repeatable)
@@ -218,7 +250,7 @@ enum Commands {
     /// Ask a node one question and print the grounded answer
     Chat {
         /// The node to ask (falls back to the default)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// The question to ask, or '-' to read it from standard input
@@ -233,12 +265,12 @@ enum Commands {
         detailed: bool,
 
         /// How many passages to ground the answer in (local node)
-        #[clap(long, value_name = "N")]
+        #[clap(short = 'k', long, value_name = "N")]
         k: Option<u32>,
 
         /// Ground the answer in this document rather than a search of the whole
         /// corpus, by filename. Repeatable (local node)
-        #[clap(long = "doc", value_name = "NAME")]
+        #[clap(short = 'd', long = "doc", value_name = "NAME")]
         doc: Vec<String>,
     },
 
@@ -248,7 +280,7 @@ enum Commands {
         query: String,
 
         /// The node to search (falls back to the default)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// Number of passages to retrieve (1..=50, default 5)
@@ -275,7 +307,7 @@ enum Commands {
     /// Ingest one or more files, directories, URLs, or stdin ('-') into a node
     Upload {
         /// The node to ingest into (falls back to the default)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// Path(s) to files or directories, http(s) URL(s), or '-' for standard input
@@ -319,7 +351,7 @@ enum Commands {
         dir: String,
 
         /// The node to sync into (falls back to the default)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// Only watch files matching these glob patterns (repeatable)
@@ -366,7 +398,7 @@ enum Commands {
     #[clap(alias = "show")]
     Cat {
         /// The node to read from (falls back to the default)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// The document to print, by name or id
@@ -377,7 +409,7 @@ enum Commands {
     /// Write a document out to a file
     Export {
         /// The node to read from (falls back to the default)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// The document to export, by name or id
@@ -394,10 +426,10 @@ enum Commands {
     /// Takes the name shown by 'knaix ls', or a document id. A name that was
     /// ingested more than once picks out every copy, and the count is stated
     /// before anything is removed.
-    #[clap(alias = "remove")]
+    #[clap(alias = "remove", alias = "delete")]
     Rm {
         /// The node to remove from (falls back to the default)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// The document to remove, by name or id
@@ -405,7 +437,7 @@ enum Commands {
         document: String,
 
         /// Skip the confirmation prompt
-        #[clap(long)]
+        #[clap(short = 'y', long)]
         yes: bool,
     },
 
@@ -442,7 +474,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node to check, as a flag for symmetry with chat and upload
-        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "node_id"
+        )]
         node: Option<String>,
     },
 
@@ -452,7 +489,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node to read, as a flag for symmetry with chat and upload
-        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "node_id"
+        )]
         node: Option<String>,
 
         /// Number of lines to retrieve (default: 50)
@@ -467,7 +509,7 @@ enum Commands {
         follow: bool,
 
         /// Filter traces involving this node (matches source or target)
-        #[clap(short = 'n', long = "node")]
+        #[clap(short = 'n', long = "node", alias = "node-id")]
         node: Option<String>,
 
         /// Filter traces by action (substring match)
@@ -490,7 +532,7 @@ enum Commands {
     /// Watch every node live: status, load, peers, and the selected node's logs
     Top {
         /// Start with this node selected
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// Seconds between refreshes
@@ -526,7 +568,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node to chat with, as a flag for symmetry with chat and upload
-        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "node_id"
+        )]
         node: Option<String>,
 
         /// Start the session answering in one or two sentences
@@ -538,12 +585,12 @@ enum Commands {
         detailed: bool,
 
         /// How many passages to ground answers in (local node)
-        #[clap(long, value_name = "N")]
+        #[clap(short = 'k', long, value_name = "N")]
         k: Option<u32>,
 
         /// Start the session grounded in this document, by filename.
         /// Repeatable (local node)
-        #[clap(long = "doc", value_name = "NAME")]
+        #[clap(short = 'd', long = "doc", value_name = "NAME")]
         doc: Vec<String>,
     },
 
@@ -578,7 +625,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node to diagnose, as a flag for symmetry with chat and upload
-        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "node_id"
+        )]
         node: Option<String>,
     },
 
@@ -588,7 +640,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node to diagnose, as a flag for symmetry with chat and upload
-        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "node_id"
+        )]
         node: Option<String>,
 
         /// Where to write it (default: knaix-report-<time>.json here)
@@ -610,7 +667,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node to measure, as a flag for symmetry with chat and upload
-        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "node_id"
+        )]
         node: Option<String>,
 
         /// How many times to run each phase
@@ -634,7 +696,12 @@ enum Commands {
         pool: bool,
 
         /// Model label to evaluate when --pool is set
-        #[clap(long, default_value = "llama-3.3-70b-q4", requires = "pool")]
+        #[clap(
+            short = 'm',
+            long,
+            default_value = "llama-3.3-70b-q4",
+            requires = "pool"
+        )]
         model: String,
 
         /// Model weights size in GiB when --pool is set
@@ -642,8 +709,13 @@ enum Commands {
         weights_gib: f64,
 
         /// Context length in tokens when --pool is set
-        #[clap(long, default_value_t = 8192, requires = "pool")]
-        context: u64,
+        #[clap(
+            long = "ctx-size",
+            alias = "context-length",
+            default_value_t = 8192,
+            requires = "pool"
+        )]
+        ctx_size: u64,
     },
 
     /// Check that a node retrieves and cites correctly, using a bundled corpus
@@ -652,7 +724,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node to test, as a flag for symmetry with chat and upload
-        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "node_id"
+        )]
         node: Option<String>,
 
         /// Leave the generated documents on the node instead of removing them
@@ -682,6 +759,10 @@ enum Commands {
         /// Remove a previously installed integration
         #[clap(long)]
         uninstall: bool,
+
+        /// Skip the confirmation prompt when installing in a script
+        #[clap(short = 'y', long, requires = "install")]
+        yes: bool,
     },
 
     /// Print a shell completion script (bash, zsh, fish, powershell, elvish)
@@ -697,7 +778,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node whose notes to show, as a flag
-        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "node_id"
+        )]
         node: Option<String>,
 
         /// Read a specific notes file instead of listing them
@@ -740,7 +826,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node to configure for, as a flag for symmetry with chat and upload
-        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "node_id"
+        )]
         node: Option<String>,
 
         /// Print POSIX shell export lines for `eval "$(knaix api --shell)"`
@@ -766,7 +857,12 @@ enum Commands {
         node_id: Option<String>,
 
         /// The node to configure for, as a flag for symmetry with chat and upload
-        #[clap(short = 'n', long = "node-id", conflicts_with = "node_id")]
+        #[clap(
+            short = 'n',
+            long = "node-id",
+            alias = "node",
+            conflicts_with = "node_id"
+        )]
         node: Option<String>,
 
         /// Revoke other local keys instead of keeping previously wired clients working
@@ -794,7 +890,7 @@ enum ContextAction {
         api_url: Option<String>,
 
         /// Default node for this context
-        #[clap(short = 'n', long = "node")]
+        #[clap(short = 'n', long = "node", alias = "node-id")]
         node: Option<String>,
 
         /// Custom PEM CA certificate bundle path for this context
@@ -876,6 +972,10 @@ enum LocalAction {
         /// Run inside a Podman container (shorthand for --container=podman)
         #[clap(long, conflicts_with_all = ["native", "container", "docker"])]
         podman: bool,
+
+        /// Restart the local node in place if it is already running (applies new startup flags)
+        #[clap(long)]
+        restart: bool,
     },
 
     /// Pick the model that answers, or auto-configure the best model for this machine's hardware
@@ -923,7 +1023,7 @@ enum LocalAction {
     /// Empty the store and start fresh, keeping your model choice
     Reset {
         /// Skip the confirmation prompt
-        #[clap(long)]
+        #[clap(short = 'y', long)]
         yes: bool,
     },
 
@@ -1017,7 +1117,7 @@ async fn main() -> std::process::ExitCode {
                 // running was being told to go and make an account.
                 let worth_pointing_local =
                     matches!(code, exit::Code::Unavailable | exit::Code::Auth)
-                        && subcommand != "login";
+                        && !matches!(subcommand, "login" | "trace" | "device" | "up" | "whoami");
                 // The URL, not just the state: the container is machine-wide but
                 // the record addressing it is per-user, so a home that lost its
                 // record was pointed at `-n local`, which then refuses.
@@ -1134,25 +1234,35 @@ fn project_globs(flags: Vec<String>, from_project: Option<&Vec<String>>) -> Vec<
 }
 
 async fn run() -> Result<()> {
-    update::cleanup_old_binary();
-    let update_task = tokio::spawn(async {
-        update::check_for_update_async().await;
-    });
-
-    // Parsed through the matches rather than `Cli::parse()` so the subcommand
-    // can be recorded for the failure note below. Reading it off `args()` put
-    // the name at a fixed position, which a global flag moves: `knaix -o json
-    // ls` reported its subcommand as `-o` and got advice meant for other
-    // commands. The matches also resolve aliases, so `ls` is recorded as
-    // `list` and only the canonical name has to be matched on.
+    // Parse CLI flags before touching the filesystem or spawning background
+    // update checks so `--version`, `--help`, and `completions` work cleanly
+    // inside read-only containers (e.g. EKS pods with readOnlyRootFilesystem).
     let matches = Cli::command().get_matches();
     if let Some(name) = subcommand_of(&matches) {
         let _ = SUBCOMMAND.set(name);
     }
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
+    if let Some(dir) = cli.config_dir {
+        config::set_config_dir_override(dir);
+    }
+    if let Some(ctx_name) = cli.context {
+        config::set_context_override(ctx_name);
+    }
+
     if cli.version {
-        println!("{} {}", brand::wordmark(), env!("CARGO_PKG_VERSION"));
+        if cli.output == OutputFormat::Json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                }))?
+            );
+        } else {
+            println!("{} {}", brand::wordmark(), env!("CARGO_PKG_VERSION"));
+        }
         return Ok(());
     }
 
@@ -1167,26 +1277,64 @@ async fn run() -> Result<()> {
         }
     };
 
-    let ctx = KnaixContext::with_flags(cli.output.clone(), cli.quiet, cli.verbose);
+    // Completions and shell-init print scripts to stdout and need neither
+    // config I/O nor background network checks.
+    if let Commands::Completions { shell } = command {
+        let shell = match shell.or_else(clap_complete::Shell::from_env) {
+            Some(s) => s,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "Could not tell which shell you are running. Name one: knaix completions <bash|zsh|fish|powershell|elvish>"
+                ))
+                .coded(exit::Code::Usage);
+            }
+        };
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let name = cmd.get_name().to_string();
+        clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
+        return Ok(());
+    }
 
-    // Read once. A file that cannot be parsed stops the command rather than
-    // being skipped, or the command runs under settings the file does not ask
-    // for while the file looks correct.
-    //
-    // Except for `init`, which is how a broken file gets replaced. Refusing to
-    // run it leaves the one command that would fix the problem unreachable, and
-    // the only way out is to delete the file by hand.
-    //
-    // And `doctor`, which reads the file itself so that a parse failure is
-    // reported as one finding among many rather than stopping the diagnosis
-    // that would have named it.
-    let project = if matches!(
-        command,
-        Commands::Init { .. } | Commands::Doctor { .. } | Commands::Report { .. }
-    ) {
-        None
-    } else {
+    update::cleanup_old_binary();
+    let update_task = tokio::spawn(async {
+        update::check_for_update_async().await;
+    });
+
+    let ctx =
+        KnaixContext::try_with_flags(cli.output.as_str().to_string(), cli.quiet, cli.verbose)?;
+
+    // Only load `.knaix.toml` for commands that act on project/node workflows
+    // (unless `--no-project` is passed), so a malformed project file never
+    // blocks `login`, `config`, `context`, `local`, `pool`, `device`, or `init`.
+    let needs_project = !cli.no_project
+        && matches!(
+            command,
+            Commands::Start { .. }
+                | Commands::List { .. }
+                | Commands::Chat { .. }
+                | Commands::Search { .. }
+                | Commands::Upload { .. }
+                | Commands::Watch { .. }
+                | Commands::Cat { .. }
+                | Commands::Export { .. }
+                | Commands::Rm { .. }
+                | Commands::Status
+                | Commands::Whoami
+                | Commands::Metrics { .. }
+                | Commands::Logs { .. }
+                | Commands::Top { .. }
+                | Commands::Repl { .. }
+                | Commands::Bench { .. }
+                | Commands::Selftest { .. }
+                | Commands::Memory { .. }
+                | Commands::Api { .. }
+                | Commands::Mcp { .. }
+        );
+    let project = if needs_project {
         project::current()?
+    } else {
+        None
     };
 
     // `doctor` reports the version as one of its own checks, so the banner
@@ -1245,23 +1393,36 @@ async fn run() -> Result<()> {
         }
         Commands::Logout => {
             // Best-effort disconnect while the token is still on disk.
-            let _ = local::disconnect().await;
-            let mut stored = config::load_stored_config();
-            if stored.token.is_none() {
+            let _ = local::disconnect_quiet().await;
+            let mut had_token = false;
+            config::update_active_config(|profile| {
+                if profile.token.is_some() {
+                    had_token = true;
+                    profile.token = None;
+                    profile.username = None;
+                }
+            })?;
+            if ctx.output_format == "json" {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "loggedOut": had_token }))?
+                );
+            } else if !had_token {
                 ctx.info(&format!(
                     "{} No session is stored on this machine.",
                     "Info:".blue()
                 ));
             } else {
-                stored.token = None;
-                stored.username = None;
-                config::save_config(&stored)?;
                 println!(
                     "{} Logged out. The saved session token has been removed.",
                     "✓".green()
                 );
             }
-            if std::env::var("KNAIX_TOKEN").is_ok() {
+            if std::env::var("KNAIX_TOKEN")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+                && ctx.output_format != "json"
+            {
                 println!(
                     "{} KNAIX_TOKEN is set in this shell and still authenticates requests.",
                     "Note:".blue()
@@ -1320,14 +1481,21 @@ async fn run() -> Result<()> {
             nodes::list_nodes(&ctx, named.as_deref()).await?;
         }
         Commands::Use { node_id } => {
-            let mut config = config::load_stored_config();
-            config.default_node_id = Some(node_id.clone());
-            config::save_config(&config)?;
-            ctx.info(&format!(
-                "{} Set default node to {}",
-                "Info:".blue(),
-                node_id.bold()
-            ));
+            config::update_active_config(|profile| {
+                profile.default_node_id = Some(node_id.clone());
+            })?;
+            if ctx.output_format == "json" {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "defaultNodeId": node_id }))?
+                );
+            } else {
+                ctx.info(&format!(
+                    "{} Set default node to {}",
+                    "Info:".blue(),
+                    node_id.bold()
+                ));
+            }
         }
         Commands::Chat {
             node_id,
@@ -1374,7 +1542,7 @@ async fn run() -> Result<()> {
                 // Scoping reads the named documents whole, so depth has
                 // nothing to select from. Third time a flag would have gone
                 // quietly nowhere.
-                if k.is_some() && !doc.is_empty() {
+                if k.is_some() && !doc.is_empty() && ctx.output_format != "json" && !ctx.quiet {
                     println!(
                         "{} {} has no effect with {}: a scoped answer reads the named documents rather than the closest passages.",
                         "Note:".blue(),
@@ -1382,7 +1550,7 @@ async fn run() -> Result<()> {
                         "--doc".cyan()
                     );
                 }
-                if k.is_some() && !target.is_local() {
+                if k.is_some() && !target.is_local() && ctx.output_format != "json" && !ctx.quiet {
                     println!(
                         "{} {} applies to a local node; a hosted node's retrieval is set by the control plane.",
                         "Note:".blue(),
@@ -1538,13 +1706,31 @@ async fn run() -> Result<()> {
                 }
 
                 if dry_run {
-                    for item in &items {
-                        match item {
-                            PlannedItem::Url(u) => {
-                                nodes::report_url_dry_run(u, checked_name.as_deref());
-                            }
-                            PlannedItem::Path(raw, plan) => {
-                                nodes::report_plan(plan, raw);
+                    if ctx.output_format == "json" {
+                        let json_items: Vec<serde_json::Value> = items
+                            .iter()
+                            .map(|item| match item {
+                                PlannedItem::Url(u) => serde_json::json!({
+                                    "target": u,
+                                    "type": "url",
+                                    "name": checked_name,
+                                    "wouldIngest": [u],
+                                    "prunedDirs": [],
+                                    "skipped": [],
+                                }),
+                                PlannedItem::Path(raw, plan) => nodes::plan_to_json(plan, raw),
+                            })
+                            .collect();
+                        println!("{}", serde_json::to_string_pretty(&json_items)?);
+                    } else {
+                        for item in &items {
+                            match item {
+                                PlannedItem::Url(u) => {
+                                    nodes::report_url_dry_run(u, checked_name.as_deref());
+                                }
+                                PlannedItem::Path(raw, plan) => {
+                                    nodes::report_plan(plan, raw);
+                                }
                             }
                         }
                     }
@@ -1665,8 +1851,16 @@ async fn run() -> Result<()> {
             }
         }
         Commands::Status => {
-            let config = config::load_config();
+            let config = ctx.config.clone();
             let local = local::summarize();
+            ctx.debug(&format!(
+                "config={} context={} api_url={} ca_cert={} local_state={}",
+                config::get_config_path().display(),
+                config.active_context.as_deref().unwrap_or("default"),
+                config.api_url,
+                config.ca_cert.as_deref().unwrap_or("none"),
+                local.state
+            ));
 
             if ctx.output_format == "json" {
                 let status_json = serde_json::json!({
@@ -1767,22 +1961,24 @@ async fn run() -> Result<()> {
             clear_ca_cert,
         } => {
             if api_url.is_some() || ca_cert.is_some() || clear_ca_cert {
-                let mut stored = config::load_stored_config();
-                if let Some(ref url) = api_url {
-                    stored.api_url = url.clone();
-                }
                 if let Some(ref path) = ca_cert {
                     crate::fs_util::load_extra_ca_certs(std::path::Path::new(path))
                         .coded(exit::Code::Precondition)?;
-                    stored.ca_cert = Some(path.clone());
                 }
-                if clear_ca_cert {
-                    stored.ca_cert = None;
-                }
-                config::save_config(&stored)?;
+                let updated = config::update_active_config(|profile| {
+                    if let Some(ref url) = api_url {
+                        profile.api_url = url.clone();
+                    }
+                    if let Some(ref path) = ca_cert {
+                        profile.ca_cert = Some(path.clone());
+                    }
+                    if clear_ca_cert {
+                        profile.ca_cert = None;
+                    }
+                })?;
                 if ctx.output_format == "json" {
-                    let mut v = serde_json::json!({ "apiUrl": stored.api_url });
-                    if let Some(ref ca) = stored.ca_cert {
+                    let mut v = serde_json::json!({ "apiUrl": updated.api_url });
+                    if let Some(ref ca) = updated.ca_cert {
                         v["caCert"] = serde_json::Value::String(ca.clone());
                     }
                     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -1810,7 +2006,7 @@ async fn run() -> Result<()> {
                 }
             } else {
                 // Report the URL and CA bundle requests actually go to, overrides included.
-                let config = config::load_config();
+                let config = ctx.config.clone();
                 if ctx.output_format == "json" {
                     let mut v = serde_json::json!({ "apiUrl": config.api_url });
                     if let Some(ref ca) = config.ca_cert {
@@ -1928,10 +2124,22 @@ async fn run() -> Result<()> {
                 container,
                 docker,
                 podman,
+                restart,
             } => {
                 let mode =
                     local::resolve_launch_mode(native, container.as_deref(), docker, podman)?;
-                local::up(port, model_url, model, mock, generation_timeout, pull, mode).await?
+                local::up_with_options(
+                    port,
+                    model_url,
+                    model,
+                    mock,
+                    generation_timeout,
+                    pull,
+                    mode,
+                    restart,
+                    ctx.quiet || ctx.output_format == "json",
+                )
+                .await?
             }
             LocalAction::Setup {
                 auto,
@@ -2018,13 +2226,13 @@ async fn run() -> Result<()> {
             pool,
             model,
             weights_gib,
-            context,
+            ctx_size,
         } => {
             if pool {
                 pool::bench::run_pool_bench(
                     &model,
                     weights_gib,
-                    context,
+                    ctx_size,
                     ctx.output_format == "json",
                 )
                 .await?;
@@ -2051,6 +2259,7 @@ async fn run() -> Result<()> {
             shell: init_shell,
             install,
             uninstall,
+            yes,
         } => {
             // One shell is supported, so requiring it named was a required
             // argument with a single legal value. Naming it still works.
@@ -2058,7 +2267,7 @@ async fn run() -> Result<()> {
             if uninstall {
                 shell::uninstall(init_shell)?;
             } else if install {
-                shell::install(init_shell)?;
+                shell::install(init_shell, yes)?;
             } else {
                 // Straight to stdout so `eval "$(knaix shell-init zsh)"` works;
                 // anything else here would be evaluated as shell code.
@@ -2067,28 +2276,7 @@ async fn run() -> Result<()> {
             return Ok(());
         }
 
-        Commands::Completions { shell } => {
-            // The shell you are running is the one you almost always want, and
-            // the process already knows it. Naming one still works, and is the
-            // only way to generate for a shell you are not currently in.
-            let shell = match shell.or_else(clap_complete::Shell::from_env) {
-                Some(s) => s,
-                None => {
-                    use crate::exit::WithCode;
-                    return Err(anyhow::anyhow!(
-                        "Could not tell which shell you are running. Name one: knaix completions <bash|zsh|fish|powershell|elvish>"
-                    ))
-                    .coded(exit::Code::Usage);
-                }
-            };
-            // Written to stdout so it can be sourced or redirected directly;
-            // anything else on stdout here would be sourced as shell code.
-            use clap::CommandFactory;
-            let mut cmd = Cli::command();
-            let name = cmd.get_name().to_string();
-            clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
-            return Ok(());
-        }
+        Commands::Completions { .. } => unreachable!("handled before config/update setup"),
         Commands::Api {
             action,
             node_id,
@@ -2239,5 +2427,10 @@ mod tests {
             assert!(remedy.contains("-n local"), "{other}: {remedy}");
             assert!(remedy.contains("use local"), "{other}: {remedy}");
         }
+    }
+
+    #[test]
+    fn cli_command_tree_passes_clap_debug_assert() {
+        Cli::command().debug_assert();
     }
 }

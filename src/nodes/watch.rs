@@ -141,9 +141,19 @@ async fn prune_paths(
         };
         let ids = superseded_by(ctx, target, &name, true).await;
         if !ids.is_empty() {
-            remove_superseded(ctx, target, &ids, &name).await;
-            ctx.info(&format!("  {} Pruned {}", "✓".green(), rel.display()));
-            pruned += 1;
+            let mut removed = 0usize;
+            for id in &ids {
+                if super::documents::delete_document_by_id(ctx, target, id)
+                    .await
+                    .is_ok()
+                {
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                ctx.info(&format!("  {} Pruned {}", "✓".green(), rel.display()));
+                pruned += 1;
+            }
         }
     }
     pruned
@@ -156,10 +166,14 @@ pub async fn watch(
     dir: &str,
     opts: &WatchOptions,
 ) -> Result<usize> {
-    let stop = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    watch_until(ctx, target, Path::new(dir), opts, stop).await
+    watch_until(
+        ctx,
+        target,
+        Path::new(dir),
+        opts,
+        crate::pool::shutdown_signal(),
+    )
+    .await
 }
 
 async fn sync_paths(

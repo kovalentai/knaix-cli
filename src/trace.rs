@@ -227,10 +227,7 @@ fn check_status(status: reqwest::StatusCode) -> Result<()> {
 /// Fetch a snapshot or stream live A2A traces from the control plane.
 pub async fn run(ctx: &KnaixContext, opts: &TraceOptions) -> Result<()> {
     if opts.follow {
-        let stop = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
-        stream_until(ctx, opts, stop).await
+        stream_until(ctx, opts, crate::pool::shutdown_signal()).await
     } else {
         snapshot(ctx, opts).await
     }
@@ -370,7 +367,7 @@ async fn stream_until_with_policy(
         }
         let is_reconnect = connected_once;
         connected_once = true;
-        attempt = 0;
+        let mut received_any_event = false;
 
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
@@ -425,6 +422,8 @@ async fn stream_until_with_policy(
                 } else {
                     println!("{}", format_trace_line(&trace));
                 }
+                received_any_event = true;
+                attempt = 0;
                 shown += 1;
                 if opts.limit.is_some_and(|max| shown >= max) {
                     return Ok(());
@@ -432,8 +431,14 @@ async fn stream_until_with_policy(
             }
         }
 
+        if received_any_event {
+            attempt = 0;
+        }
         if attempt >= max_reconnects {
-            return Ok(());
+            return Err(anyhow!(
+                "Telemetry stream closed repeatedly and exceeded maximum reconnect attempts ({max_reconnects})."
+            ))
+            .coded(Code::Unavailable);
         }
         let delay = backoff_fn(attempt);
         attempt += 1;

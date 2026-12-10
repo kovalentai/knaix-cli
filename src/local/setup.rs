@@ -129,11 +129,11 @@ pub fn plan_auto_setup(
             return AutoSetupPlan {
                 hardware: profile.clone(),
                 recommended,
-                target_model,
+                target_model: target_model.clone(),
                 action: AutoAction::NeedsInstall,
                 server_url: Some(ollama.url.clone()),
                 server_label: Some(ollama.label.clone()),
-                install_hint: format!("ollama pull {}", recommended.ollama_tag),
+                install_hint: format!("ollama pull {}", target_model),
                 reason: "Ollama is running with no fitting model and --no-pull was set".to_string(),
             };
         }
@@ -301,6 +301,10 @@ pub async fn connect_model_and_restart(url: String, model: String) -> Result<()>
 
 /// Restart or start the local node with the saved choice without interactive prompts.
 pub async fn apply_node_choice(node: &LocalNode) -> Result<()> {
+    apply_node_choice_with_quiet(node, false).await
+}
+
+pub async fn apply_node_choice_with_quiet(node: &LocalNode, quiet: bool) -> Result<()> {
     let container_rt = node
         .container_runtime
         .unwrap_or_else(active_container_runtime);
@@ -325,7 +329,7 @@ pub async fn apply_node_choice(node: &LocalNode) -> Result<()> {
         LocalEngine::Native => LaunchMode::Native,
         LocalEngine::Container => LaunchMode::Container(ContainerChoice::Runtime(container_rt)),
     };
-    up(
+    up_with_options(
         None,
         node.model_url.clone(),
         node.model.clone(),
@@ -333,6 +337,8 @@ pub async fn apply_node_choice(node: &LocalNode) -> Result<()> {
         None,
         false,
         mode,
+        false,
+        quiet,
     )
     .await
 }
@@ -359,7 +365,13 @@ pub async fn auto_setup(opts: AutoSetupOptions) -> Result<Option<(String, String
                 plan.recommended.weights_gib,
                 plan.recommended.reason
             );
-            println!("{} {:?}", "Planned action:".bold(), plan.action);
+            let action_label = match plan.action {
+                AutoAction::ConnectExisting => "Connect to running model server",
+                AutoAction::PullOnRunningOllama => "Pull model on running Ollama",
+                AutoAction::StartOllamaAndPull => "Start Ollama and pull model",
+                AutoAction::NeedsInstall => "Model server or model install required",
+            };
+            println!("{} {}", "Planned action:".bold(), action_label);
             println!("  {}", plan.reason);
         }
         return Ok(None);
@@ -438,7 +450,7 @@ pub async fn auto_setup(opts: AutoSetupOptions) -> Result<Option<(String, String
 
     let node = remember_choice(saved, Some(url.clone()), Some(model.clone()))?;
     if opts.apply_node {
-        apply_node_choice(&node).await?;
+        apply_node_choice_with_quiet(&node, opts.json).await?;
         let _ = set_local_as_default(opts.json);
     }
 
@@ -778,6 +790,7 @@ pub(super) fn remember_choice(
         container_runtime: None,
         pid: None,
         data_dir: None,
+        sandbox: None,
         model_url: None,
         model: None,
         remote_id: None,

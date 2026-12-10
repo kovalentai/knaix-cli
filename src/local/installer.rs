@@ -250,14 +250,26 @@ async fn install_inner(
     }
     let manifest_version = native::verify_manifest(staging)?;
 
-    // Swap staging into place cleanly (preserve previous until move succeeds).
-    if dest.exists() {
-        fs::remove_dir_all(dest).context("Could not replace existing runtime directory")?;
-    }
+    // Swap staging into place atomically so a failed rename never leaves the
+    // machine without its previous working runtime.
     if let Some(parent) = dest.parent() {
         create_private_dir(parent)?;
     }
-    fs::rename(staging, dest).context("Could not move runtime into destination directory")?;
+    let backup = dest.with_extension(format!("bak-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&backup);
+    let had_previous = dest.exists();
+    if had_previous {
+        fs::rename(dest, &backup).context("Could not back up existing runtime directory")?;
+    }
+    if let Err(err) = fs::rename(staging, dest) {
+        if had_previous {
+            let _ = fs::rename(&backup, dest);
+        }
+        return Err(err).context("Could not move runtime into destination directory");
+    }
+    if had_previous {
+        let _ = fs::remove_dir_all(&backup);
+    }
 
     let ver_note = manifest_version
         .map(|v| format!(" ({v})"))

@@ -8,6 +8,7 @@ use crate::device::gateway::{self, Config as GatewayConfig, Gateway, SharedUpstr
 use crate::device::hardware;
 use crate::device::llama;
 use crate::device::ticket::PinnedKey;
+use crate::exit::{Code, WithCode};
 use crate::pool::net::{detect_lan_ip, is_allowed_lan_ip};
 use crate::pool::state::{load_worker, WorkerState};
 use anyhow::{anyhow, Context, Result};
@@ -106,12 +107,18 @@ pub fn build_lan_gateway(
 
 /// Run the LAN worker gateway and 15s heartbeat loop in the foreground.
 pub async fn run_worker(bind: Option<&str>, rpc_port: Option<u16>, as_json: bool) -> Result<()> {
-    let worker = load_worker()?.ok_or_else(|| {
-        anyhow!("This machine is not enrolled in a local LAN pool. Run 'knaix pool join <token>' first.")
-    })?;
-    run_worker_with(worker, bind, rpc_port, as_json, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    let worker = load_worker()?
+        .ok_or_else(|| {
+            anyhow!("This machine is not enrolled in a local LAN pool. Run 'knaix pool join <token>' first.")
+        })
+        .coded(Code::Precondition)?;
+    run_worker_with(
+        worker,
+        bind,
+        rpc_port,
+        as_json,
+        crate::pool::shutdown_signal(),
+    )
     .await
 }
 
@@ -156,7 +163,7 @@ async fn run_worker_with(
     }
 
     // Immediate heartbeat on startup so the coordinator sees this worker online right away.
-    if let Ok(reply) = send_worker_heartbeat(
+    match send_worker_heartbeat(
         &client,
         &worker,
         &endpoint,
@@ -166,9 +173,16 @@ async fn run_worker_with(
     )
     .await
     {
-        for w in reply.warnings {
+        Ok(reply) => {
+            for w in reply.warnings {
+                if !as_json {
+                    eprintln!("warning: {w}");
+                }
+            }
+        }
+        Err(err) => {
             if !as_json {
-                eprintln!("warning: {w}");
+                eprintln!("warning: initial heartbeat failed: {err}");
             }
         }
     }
@@ -184,7 +198,7 @@ async fn run_worker_with(
         tokio::select! {
             _ = &mut stop => break,
             _ = ticker.tick() => {
-                let _ = send_worker_heartbeat(
+                if let Err(err) = send_worker_heartbeat(
                     &client,
                     &worker,
                     &endpoint,
@@ -192,7 +206,12 @@ async fn run_worker_with(
                     offer.total_bytes,
                     offer.usable_bytes,
                 )
-                .await;
+                .await
+                {
+                    if !as_json {
+                        eprintln!("warning: heartbeat failed: {err}");
+                    }
+                }
             }
         }
     }

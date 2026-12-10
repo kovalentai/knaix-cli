@@ -60,6 +60,16 @@ pub fn add(
                 let snap = stored.snapshot_active();
                 stored.contexts.insert(old, snap);
             }
+        } else if name != "default"
+            && !stored.contexts.contains_key("default")
+            && (stored.token.is_some()
+                || stored.default_node_id.is_some()
+                || stored.ca_cert.is_some())
+        {
+            // Preserve an existing unnamed session under `default` instead of
+            // discarding its token or default node on first context switch.
+            let snap = stored.snapshot_active();
+            stored.contexts.insert("default".to_string(), snap);
         }
         stored.apply_profile(&profile);
         stored.active_context = Some(name.to_string());
@@ -103,6 +113,12 @@ pub fn use_context(ctx: &KnaixContext, name: &str) -> Result<()> {
             let snap = stored.snapshot_active();
             stored.contexts.insert(old, snap);
         }
+    } else if name != "default"
+        && !stored.contexts.contains_key("default")
+        && (stored.token.is_some() || stored.default_node_id.is_some() || stored.ca_cert.is_some())
+    {
+        let snap = stored.snapshot_active();
+        stored.contexts.insert("default".to_string(), snap);
     }
 
     stored.apply_profile(&target);
@@ -269,10 +285,10 @@ pub fn current(ctx: &KnaixContext) -> Result<()> {
 /// Report the active identity, context, auth source, and default node.
 /// Exits 3 (`Code::Auth`) when no session token is configured.
 pub fn whoami(ctx: &KnaixContext, project_node: Option<&str>) -> Result<()> {
-    let effective = load_config();
+    let effective = crate::config::try_load_config()?;
     let from_env_token = std::env::var("KNAIX_TOKEN")
         .ok()
-        .is_some_and(|v| !v.is_empty());
+        .is_some_and(|v| !v.trim().is_empty());
     let auth_source = if from_env_token {
         "KNAIX_TOKEN"
     } else if effective.token.is_some() {

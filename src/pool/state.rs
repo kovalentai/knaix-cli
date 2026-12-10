@@ -103,6 +103,34 @@ pub fn coordinator_log_path() -> Result<PathBuf> {
     Ok(pool_dir()?.join("coordinator.log"))
 }
 
+pub fn coordinator_pid_path() -> Result<PathBuf> {
+    Ok(pool_dir()?.join("coordinator.pid"))
+}
+
+pub fn save_coordinator_pid(pid: u32) -> Result<PathBuf> {
+    let path = coordinator_pid_path()?;
+    write_private(&path, format!("{pid}\n").as_bytes())?;
+    Ok(path)
+}
+
+pub fn load_coordinator_pid() -> Result<Option<u32>> {
+    let path = coordinator_pid_path()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw =
+        fs::read_to_string(&path).with_context(|| format!("Could not read {}", path.display()))?;
+    Ok(raw.trim().parse::<u32>().ok())
+}
+
+pub fn remove_coordinator_pid() -> Result<()> {
+    let path = coordinator_pid_path()?;
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    Ok(())
+}
+
 pub fn coordinator_key_path() -> Result<PathBuf> {
     Ok(pool_dir()?.join("coordinator.key"))
 }
@@ -144,6 +172,7 @@ pub fn load_coordinator() -> Result<Option<CoordinatorState>> {
 pub fn remove_coordinator() -> Result<bool> {
     let state = coordinator_state_path()?;
     let key = coordinator_key_path()?;
+    let pid = coordinator_pid_path()?;
     let mut removed = false;
     if state.exists() {
         fs::remove_file(&state)?;
@@ -151,6 +180,10 @@ pub fn remove_coordinator() -> Result<bool> {
     }
     if key.exists() {
         fs::remove_file(&key)?;
+        removed = true;
+    }
+    if pid.exists() {
+        fs::remove_file(&pid)?;
         removed = true;
     }
     Ok(removed)
@@ -222,8 +255,15 @@ mod tests {
         };
         save_coordinator(&coord).unwrap();
         assert_eq!(load_coordinator().unwrap().unwrap(), coord);
+        assert_eq!(load_coordinator_pid().unwrap(), None);
+        save_coordinator_pid(42424).unwrap();
+        assert_eq!(load_coordinator_pid().unwrap(), Some(42424));
+        remove_coordinator_pid().unwrap();
+        assert_eq!(load_coordinator_pid().unwrap(), None);
+        save_coordinator_pid(42425).unwrap();
         assert!(remove_coordinator().unwrap());
         assert!(load_coordinator().unwrap().is_none());
+        assert!(load_coordinator_pid().unwrap().is_none());
         assert!(load_coordinator_key().is_err());
 
         let worker = WorkerState {

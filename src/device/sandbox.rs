@@ -437,7 +437,6 @@ pub struct NativeNodeSandboxPaths<'a> {
 /// Resolved launch plan for the native local Node Runtime.
 pub struct NativeSandboxPlan {
     /// `"sandbox-exec"`, `"bwrap"`, or `"direct"`.
-    #[allow(dead_code)]
     pub mode: &'static str,
     pub program: PathBuf,
     pub args: Vec<String>,

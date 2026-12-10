@@ -45,7 +45,7 @@ pub use docker::{
 };
 #[cfg(test)]
 use docker::{reachable_from_container, HOST_GATEWAY};
-pub use relay::{connect, connect_snapshot, disconnect, recent_container_logs};
+pub use relay::{connect, connect_snapshot, disconnect, disconnect_quiet, recent_container_logs};
 #[cfg(all(test, unix))]
 use relay::{connect_snapshot_inner, relay_loop};
 #[cfg(test)]
@@ -181,6 +181,9 @@ pub struct LocalNode {
     /// On-disk PGlite data directory when running with `LocalEngine::Native`.
     #[serde(default)]
     pub data_dir: Option<String>,
+    /// Active OS sandbox mode when running natively (`sandbox-exec`, `bwrap`, or `direct`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
     /// The model server the node was last started against, remembered so a
     /// later `up` does not silently drop back to the mock. Absent on state
     /// written before this was recorded, and when the mock is in use.
@@ -367,14 +370,41 @@ fn pull_image(rt: ContainerRuntime, tag: &str) -> Result<()> {
             let _ = std::fs::create_dir_all(&tmp);
             let cfg_file = tmp.join("config.json");
             let _ = std::fs::write(&cfg_file, "{}\n");
-            let (env_key, env_val) = match rt {
-                ContainerRuntime::Docker => ("DOCKER_CONFIG", tmp.to_string_lossy().into_owned()),
-                ContainerRuntime::Podman => (
-                    "REGISTRY_AUTH_FILE",
-                    cfg_file.to_string_lossy().into_owned(),
-                ),
-            };
-            let retry = runtime_streaming_with_env(rt, &["pull", tag], &[(env_key, &env_val)]);
+            let mut owned_env: Vec<(&str, String)> = Vec::new();
+            match rt {
+                ContainerRuntime::Docker => {
+                    // Preserve the active Docker context socket (e.g. Docker
+                    // Desktop or Colima) before pointing DOCKER_CONFIG at an
+                    // empty dir, so `docker pull` does not fall back to a
+                    // nonexistent `/var/run/docker.sock`.
+                    if std::env::var_os("DOCKER_HOST").is_none() {
+                        if let Ok(host) = runtime_cmd(
+                            rt,
+                            &[
+                                "context",
+                                "inspect",
+                                "--format",
+                                "{{.Endpoints.docker.Host}}",
+                            ],
+                        ) {
+                            let host = host.trim();
+                            if !host.is_empty() {
+                                owned_env.push(("DOCKER_HOST", host.to_string()));
+                            }
+                        }
+                    }
+                    owned_env.push(("DOCKER_CONFIG", tmp.to_string_lossy().into_owned()));
+                }
+                ContainerRuntime::Podman => {
+                    owned_env.push((
+                        "REGISTRY_AUTH_FILE",
+                        cfg_file.to_string_lossy().into_owned(),
+                    ));
+                }
+            }
+            let env_refs: Vec<(&str, &str)> =
+                owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let retry = runtime_streaming_with_env(rt, &["pull", tag], &env_refs);
             let _ = std::fs::remove_dir_all(&tmp);
             match retry {
                 Ok(()) => Ok(()),
@@ -394,9 +424,44 @@ pub async fn up(
     pull: bool,
     mode: LaunchMode,
 ) -> Result<()> {
+    up_with_options(
+        port,
+        model_url,
+        model,
+        mock,
+        generation_timeout,
+        pull,
+        mode,
+        false,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn up_with_options(
+    port: Option<u16>,
+    model_url: Option<String>,
+    model: Option<String>,
+    mock: bool,
+    generation_timeout: Option<u64>,
+    pull: bool,
+    mode: LaunchMode,
+    restart: bool,
+    quiet: bool,
+) -> Result<()> {
     let rt = match mode {
         LaunchMode::Native => {
-            return up_native(port, model_url, model, mock, generation_timeout).await;
+            return up_native(
+                port,
+                model_url,
+                model,
+                mock,
+                generation_timeout,
+                restart,
+                quiet,
+            )
+            .await;
         }
         LaunchMode::Container(choice) => resolve_container_runtime(choice)?,
     };
@@ -429,44 +494,60 @@ pub async fn up(
         && !published_on_loopback_only(
             &runtime_cmd(rt, &["port", CONTAINER, "8080"]).unwrap_or_default(),
         );
-    if exposed {
-        println!(
-            "{} This node was published on every network interface, so anyone on your\n  network could read and change its knowledge base without a credential.\n  Restarting it on {} now. Your documents are kept.",
-            "Warning:".yellow(),
-            LOOPBACK_HOST.cyan()
-        );
+    if exposed || (restart && ours.is_some()) {
+        if exposed && !quiet {
+            println!(
+                "{} This node was published on every network interface, so anyone on your\n  network could read and change its knowledge base without a credential.\n  Restarting it on {} now. Your documents are kept.",
+                "Warning:".yellow(),
+                LOOPBACK_HOST.cyan()
+            );
+        }
         let _ = runtime_cmd(rt, &["rm", "-f", CONTAINER]);
     }
 
-    if let (Some(node), false) = (&ours, exposed) {
+    if let (Some(node), false, false) = (&ours, exposed, restart) {
         // The container reads its model configuration once, at startup. Flags
         // passed to a node that is already up are read here and dropped, so an
         // explicit request to change what answers has to say it did not take
         // rather than print the same "already running" line as a bare `up`.
-        if mock || model_url.is_some() || model.is_some() {
-            println!(
-                "{} Local node already running on {}. Model flags only apply at startup, so it keeps its current answer source.\n  Run {} then {} to apply this, or {} to change it and restart in place.",
-                "Warning:".yellow(),
-                node.base_url().cyan(),
-                crate::brand::cmd("local down"),
-                crate::brand::cmd("local up"),
-                crate::brand::cmd("local setup")
-            );
-        } else {
-            println!(
-                "{} Local node already running on {}.",
-                "Info:".blue(),
-                node.base_url().cyan()
-            );
+        if !quiet {
+            if mock || model_url.is_some() || model.is_some() {
+                println!(
+                    "{} Local node already running on {}. Model flags only apply at startup, so it keeps its current answer source.\n  Pass {} to recreate in place, run {} then {}, or {} to change it and restart in place.",
+                    "Warning:".yellow(),
+                    node.base_url().cyan(),
+                    "--restart".cyan(),
+                    crate::brand::cmd("local down"),
+                    crate::brand::cmd("local up"),
+                    crate::brand::cmd("local setup")
+                );
+            } else if generation_timeout.is_some() || port.is_some() {
+                println!(
+                    "{} Local node already running on {}. Startup flags only apply on launch, so it keeps its current settings.\n  Pass {} to recreate in place, or run {} then {}.",
+                    "Warning:".yellow(),
+                    node.base_url().cyan(),
+                    "--restart".cyan(),
+                    crate::brand::cmd("local down"),
+                    crate::brand::cmd("local up")
+                );
+            } else {
+                println!(
+                    "{} Local node already running on {}.",
+                    "Info:".blue(),
+                    node.base_url().cyan()
+                );
+            }
         }
         // A second `up` on a live node is still a chance to grant the shorthand
         // to someone who never set a default.
         if let DefaultOutcome::JustSet = make_local_default_if_unset() {
-            println!(
-                "  {} Set as your default node, so you can drop {}.",
-                "✓".green(),
-                "-n local".cyan()
-            );
+            if !quiet {
+                println!(
+                    "  {} Set as your default node, so you can drop {}.",
+                    "✓".green(),
+                    "-n local".cyan()
+                );
+            }
         }
         return Ok(());
     }
@@ -666,6 +747,7 @@ pub async fn up(
         container_runtime: Some(rt),
         pid: None,
         data_dir: None,
+        sandbox: Some(format!("container:{}", rt.binary())),
         model_url: launch.model_url.clone(),
         model: launch.model.clone(),
         remote_id: prev_remote_id,
@@ -675,14 +757,16 @@ pub async fn up(
     };
     save(&node)?;
 
-    wait_until_ready(&node).await?;
-    warm_up(&node).await;
+    wait_until_ready(&node, quiet).await?;
+    warm_up(&node, quiet).await;
 
-    println!(
-        "\n{} Local node ready on {}.",
-        "✓".green(),
-        node.base_url().cyan()
-    );
+    if !quiet {
+        println!(
+            "\n{} Local node ready on {}.",
+            "✓".green(),
+            node.base_url().cyan()
+        );
+    }
     if launch.model_url.is_none() {
         if mock {
             println!(
@@ -869,9 +953,11 @@ fn generation_error_message(body: &str) -> Option<String> {
 /// to open already reads. Loading a large model's weights is most of this wait,
 /// and it can run to the timeout; an unchanging line for ninety seconds is the
 /// exact thing this command is meant to stop doing.
-async fn warm_up(node: &LocalNode) {
-    print!("  Warming the store and model");
-    let _ = std::io::Write::flush(&mut std::io::stdout());
+async fn warm_up(node: &LocalNode, quiet: bool) {
+    if !quiet {
+        print!("  Warming the store and model");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
     let started = std::time::Instant::now();
 
     let mut warming = std::pin::pin!(warm(node));
@@ -884,11 +970,17 @@ async fn warm_up(node: &LocalNode) {
         tokio::select! {
             done = &mut warming => break done,
             _ = ticks.tick() => {
-                print!(".");
-                let _ = std::io::Write::flush(&mut std::io::stdout());
+                if !quiet {
+                    print!(".");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                }
             }
         }
     };
+
+    if quiet {
+        return;
+    }
 
     match warmed {
         Warmth::Warmed => println!(" ({:.1}s)", started.elapsed().as_secs_f64()),
@@ -917,17 +1009,21 @@ async fn warm_up(node: &LocalNode) {
     }
 }
 
-async fn wait_until_ready(node: &LocalNode) -> Result<()> {
+async fn wait_until_ready(node: &LocalNode, quiet: bool) -> Result<()> {
     let client = crate::fs_util::http_client(std::time::Duration::from_secs(2))?;
     let url = format!("{}/health", node.base_url());
 
-    print!("  Waiting for the node to open its store");
-    let _ = std::io::Write::flush(&mut std::io::stdout());
+    if !quiet {
+        print!("  Waiting for the node to open its store");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
 
     for _ in 0..60 {
         if let Ok(resp) = client.get(&url).send().await {
             if resp.status().is_success() {
-                println!();
+                if !quiet {
+                    println!();
+                }
                 return Ok(());
             }
         }
@@ -935,7 +1031,9 @@ async fn wait_until_ready(node: &LocalNode) -> Result<()> {
         // ready, and its logs say why; waiting out the timeout would bury them.
         if node.engine == LocalEngine::Native {
             if !native::is_native_running(node) {
-                println!();
+                if !quiet {
+                    println!();
+                }
                 let logs = native::read_native_logs(20)
                     .map(|l| l.join("\n"))
                     .unwrap_or_default();
@@ -946,18 +1044,24 @@ async fn wait_until_ready(node: &LocalNode) -> Result<()> {
                 .container_runtime
                 .unwrap_or_else(active_container_runtime);
             if container_state_with(rt).as_deref() != Some("running") {
-                println!();
+                if !quiet {
+                    println!();
+                }
                 let logs =
                     runtime_cmd(rt, &["logs", "--tail", "20", CONTAINER]).unwrap_or_default();
                 return Err(anyhow!("The local node stopped while starting:\n{}", logs));
             }
         }
-        print!(".");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if !quiet {
+            print!(".");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 
-    println!();
+    if !quiet {
+        println!();
+    }
     let logs = if node.engine == LocalEngine::Native {
         native::read_native_logs(20)
             .map(|l| l.join("\n"))
@@ -986,32 +1090,54 @@ async fn up_native(
     model: Option<String>,
     mock: bool,
     generation_timeout: Option<u64>,
+    restart: bool,
+    quiet: bool,
 ) -> Result<()> {
     let saved = load();
     if let Some(existing) = saved.as_ref().filter(|n| native::is_native_running(n)) {
-        if mock || model_url.is_some() || model.is_some() {
-            println!(
-                "{} Local native node already running on {}. Model flags only apply at startup, so it keeps its current answer source.\n  Run {} then {} to apply this.",
-                "Warning:".yellow(),
-                existing.base_url().cyan(),
-                crate::brand::cmd("local down"),
-                crate::brand::cmd("local up")
-            );
+        if restart {
+            if let Some(pid) = existing.pid {
+                native::stop_native_pid(pid);
+            }
         } else {
-            println!(
-                "{} Local native node already running on {}.",
-                "Info:".blue(),
-                existing.base_url().cyan()
-            );
+            if !quiet {
+                if mock || model_url.is_some() || model.is_some() {
+                    println!(
+                        "{} Local native node already running on {}. Model flags only apply at startup, so it keeps its current answer source.\n  Pass {} to restart in place, or run {} then {}.",
+                        "Warning:".yellow(),
+                        existing.base_url().cyan(),
+                        "--restart".cyan(),
+                        crate::brand::cmd("local down"),
+                        crate::brand::cmd("local up")
+                    );
+                } else if generation_timeout.is_some() || port.is_some() {
+                    println!(
+                        "{} Local native node already running on {}. Startup flags only apply on launch, so it keeps its current settings.\n  Pass {} to restart in place, or run {} then {}.",
+                        "Warning:".yellow(),
+                        existing.base_url().cyan(),
+                        "--restart".cyan(),
+                        crate::brand::cmd("local down"),
+                        crate::brand::cmd("local up")
+                    );
+                } else {
+                    println!(
+                        "{} Local native node already running on {}.",
+                        "Info:".blue(),
+                        existing.base_url().cyan()
+                    );
+                }
+            }
+            if let DefaultOutcome::JustSet = make_local_default_if_unset() {
+                if !quiet {
+                    println!(
+                        "  {} Set as your default node, so you can drop {}.",
+                        "✓".green(),
+                        "-n local".cyan()
+                    );
+                }
+            }
+            return Ok(());
         }
-        if let DefaultOutcome::JustSet = make_local_default_if_unset() {
-            println!(
-                "  {} Set as your default node, so you can drop {}.",
-                "✓".green(),
-                "-n local".cyan()
-            );
-        }
-        return Ok(());
     }
 
     let layout = match native::discover_runtime() {
@@ -1055,7 +1181,7 @@ async fn up_native(
         generation_timeout_ms(launch.model_url.as_deref(), launch.generation_timeout_secs)
             .unwrap_or(DEFAULT_GENERATION_TIMEOUT_SECS * 1000);
 
-    let pid = native::spawn_native(
+    let (pid, sandbox_mode) = native::spawn_native(
         &layout,
         launch.port,
         &instance_id,
@@ -1073,6 +1199,7 @@ async fn up_native(
         container_runtime: None,
         pid: Some(pid),
         data_dir: Some(data_path.to_string_lossy().into_owned()),
+        sandbox: Some(sandbox_mode.to_string()),
         model_url: launch.model_url.clone(),
         model: launch.model.clone(),
         remote_id: prev_remote_id,
@@ -1082,20 +1209,38 @@ async fn up_native(
     };
     save(&node)?;
 
-    wait_until_ready(&node).await?;
-    warm_up(&node).await;
+    if let Err(err) = wait_until_ready(&node, quiet).await {
+        // Tear down the spawned child on startup timeout/failure so we never
+        // leave an orphaned node process holding the port or PGlite lock.
+        native::stop_native_pid(pid);
+        let mut stopped = node;
+        stopped.pid = None;
+        let _ = save(&stopped);
+        return Err(err);
+    }
+    warm_up(&node, quiet).await;
 
-    println!(
-        "\n{} Local native node ready on {} (no container runtime required).",
-        "✓".green(),
-        node.base_url().cyan()
-    );
-    if let DefaultOutcome::JustSet = make_local_default_if_unset() {
+    if !quiet {
         println!(
-            "  {} Set as your default node, so you can drop {}.",
+            "\n{} Local native node ready on {} (no container runtime required).",
             "✓".green(),
-            "-n local".cyan()
+            node.base_url().cyan()
         );
+        if sandbox_mode == "direct" {
+            eprintln!(
+                "{} Native sandbox unavailable on this host; running unsandboxed (set KNAIX_DISABLE_SANDBOX=1 to acknowledge).",
+                "Warning:".yellow()
+            );
+        }
+    }
+    if let DefaultOutcome::JustSet = make_local_default_if_unset() {
+        if !quiet {
+            println!(
+                "  {} Set as your default node, so you can drop {}.",
+                "✓".green(),
+                "-n local".cyan()
+            );
+        }
     }
     Ok(())
 }
@@ -1168,37 +1313,42 @@ pub async fn reset(yes: bool) -> Result<()> {
 
 pub fn down(purge: bool) -> Result<()> {
     let saved = load();
-    if saved
-        .as_ref()
-        .is_some_and(|n| n.engine == LocalEngine::Native)
-    {
-        let stopped = saved
-            .as_ref()
-            .and_then(|n| n.pid)
-            .is_some_and(native::stop_native_pid);
+    if let Some(mut node) = saved.clone().filter(|n| n.engine == LocalEngine::Native) {
+        let stopped = node.pid.is_some_and(native::stop_native_pid);
         if stopped {
             println!("{} Local native node stopped.", "✓".green());
         } else {
             println!("{} No local native node is running.", "Info:".blue());
         }
         if purge {
-            native::purge_native_data(saved.as_ref())?;
+            native::purge_native_data(Some(&node))?;
             println!("{} Local store deleted.", "✓".green());
             clear_state();
-        } else if let Some(dir) = saved.as_ref().and_then(|n| n.data_dir.as_deref()) {
-            println!(
-                "  Its store is kept at {}; {} to delete it.",
-                dir.cyan(),
-                crate::brand::cmd("local down --purge")
-            );
+        } else {
+            if node.pid.is_some() {
+                node.pid = None;
+                let _ = save(&node);
+            }
+            if let Some(dir) = node.data_dir.as_deref() {
+                println!(
+                    "  Its store is kept at {}; {} to delete it.",
+                    dir.cyan(),
+                    crate::brand::cmd("local down --purge")
+                );
+            }
         }
         return Ok(());
     }
 
+    // Native-only machine with no saved state and no container runtime installed.
     let rt = saved
         .as_ref()
         .and_then(|n| n.container_runtime)
         .unwrap_or_else(active_container_runtime);
+    if saved.is_none() && runtime_available(rt).is_err() {
+        println!("{} No local node is running.", "Info:".blue());
+        return Ok(());
+    }
     runtime_available(rt)?;
 
     if container_state_with(rt).is_none() {
@@ -1284,6 +1434,12 @@ pub async fn status(json: bool) -> Result<()> {
         _ => false,
     };
 
+    let live_pid = if running {
+        node.as_ref().and_then(|n| n.pid)
+    } else {
+        None
+    };
+
     if json {
         println!(
             "{}",
@@ -1293,7 +1449,8 @@ pub async fn status(json: bool) -> Result<()> {
                 "state": state,
                 "engine": node.as_ref().map(|n| n.engine),
                 "containerRuntime": node.as_ref().and_then(|n| n.container_runtime),
-                "pid": node.as_ref().and_then(|n| n.pid),
+                "sandbox": node.as_ref().and_then(|n| n.sandbox.clone()),
+                "pid": live_pid,
                 "dataDir": node.as_ref().and_then(|n| n.data_dir.clone()),
                 "url": node.as_ref().map(|n| n.base_url()),
                 "modelUrl": node.as_ref().and_then(|n| n.model_url.clone()),
@@ -1326,7 +1483,7 @@ pub async fn status(json: bool) -> Result<()> {
         table.add_row(vec![
             "Engine".dimmed().to_string(),
             match n.engine {
-                LocalEngine::Native => match n.pid {
+                LocalEngine::Native => match live_pid {
                     Some(pid) => format!("native (pid {pid})"),
                     None => "native".to_string(),
                 },
@@ -1336,6 +1493,16 @@ pub async fn status(json: bool) -> Result<()> {
                 }
             },
         ]);
+        if let Some(sb) = &n.sandbox {
+            table.add_row(vec![
+                "Sandbox".dimmed().to_string(),
+                if sb == "direct" {
+                    "disabled (direct)".yellow().to_string()
+                } else {
+                    sb.green().to_string()
+                },
+            ]);
+        }
         table.add_row(vec![
             "URL".dimmed().to_string(),
             n.base_url().cyan().to_string(),
@@ -1350,10 +1517,12 @@ pub async fn status(json: bool) -> Result<()> {
                 dir.dimmed().to_string(),
             ]);
         }
-        table.add_row(vec![
-            "Image".dimmed().to_string(),
-            n.image.dimmed().to_string(),
-        ]);
+        if n.engine == LocalEngine::Container {
+            table.add_row(vec![
+                "Image".dimmed().to_string(),
+                n.image.dimmed().to_string(),
+            ]);
+        }
         // What is actually answering. The difference between a model and the
         // mock shows up only in the wording, so it has to be stated somewhere.
         table.add_row(vec![
@@ -1656,6 +1825,7 @@ mod tests {
             container_runtime: None,
             pid: None,
             data_dir: None,
+            sandbox: None,
             model_url: url.map(String::from),
             model: model.map(String::from),
             remote_id: None,

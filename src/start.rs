@@ -405,7 +405,8 @@ async fn ensure_ready_target_with(
             if ctx.config.token.is_none() {
                 crate::login::login().await?;
             }
-            let refreshed = KnaixContext::new(ctx.output_format.clone());
+            let refreshed =
+                KnaixContext::try_with_flags(ctx.output_format.clone(), ctx.quiet, ctx.verbose)?;
             if let Some(target) = nodes::resolve_target(&refreshed, None).await? {
                 return Ok(target);
             }
@@ -1061,6 +1062,7 @@ mod tests {
             container_runtime: None,
             pid: None,
             data_dir: None,
+            sandbox: None,
             model_url: None,
             model: None,
             remote_id: None,
@@ -1379,6 +1381,7 @@ mod tests {
             container_runtime: None,
             pid: None,
             data_dir: None,
+            sandbox: None,
             model_url: None,
             model: None,
             remote_id: None,

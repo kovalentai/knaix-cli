@@ -148,7 +148,7 @@ pub enum McpAction {
         client: McpClient,
 
         /// The node to connect to (falls back to the default)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// Install into the user or project config file
@@ -182,7 +182,7 @@ pub enum McpAction {
         client: McpClient,
 
         /// The node whose local key should be revoked (falls back to the default)
-        #[clap(short = 'n', long = "node-id")]
+        #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
         /// Remove from the user or project config file
@@ -1577,6 +1577,7 @@ mod tests {
             container_runtime: None,
             pid: None,
             data_dir: None,
+            sandbox: None,
             model_url: None,
             model: None,
             remote_id: None,

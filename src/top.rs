@@ -113,38 +113,61 @@ impl Snapshot {
 /// Run `knaix top`.
 ///
 /// Three ways out, chosen by what the caller can actually use rather than by a
-/// flag alone: `--json` is one snapshot for a script, a pipe gets a plain table
-/// repeated on the interval, and a terminal gets the live view.
+/// flag alone: `-o json` is one snapshot for a script, a non-TTY stdin emits
+/// one plain snapshot and exits (preventing hangs in pipes/CI), a piped stdout
+/// with interactive stdin repeats until SIGINT/SIGTERM, and a full terminal
+/// gets the live TUI view.
 pub async fn run(ctx: &KnaixContext, opts: Options) -> Result<()> {
     let interval = opts.interval.max(MIN_INTERVAL);
 
     if ctx.output_format == "json" {
-        let snapshot = snapshot(ctx, true).await?;
-        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        let mut snap = snapshot(ctx, true).await?;
+        filter_snapshot_node(&mut snap, opts.node_id.as_deref());
+        println!("{}", serde_json::to_string_pretty(&snap)?);
+        return Ok(());
+    }
+
+    if !std::io::stdin().is_terminal() {
+        let mut snap = snapshot(ctx, true).await?;
+        filter_snapshot_node(&mut snap, opts.node_id.as_deref());
+        println!("{}", plain_table(&snap));
         return Ok(());
     }
 
     if !std::io::stdout().is_terminal() {
-        return follow_plain(ctx, interval).await;
+        return follow_plain(ctx, interval, opts.node_id.as_deref()).await;
     }
 
     view::run(ctx, opts, interval).await
 }
 
-/// The pipe case: the same table, printed again on every interval. No cursor
-/// control, because whatever is reading this cannot redraw.
-async fn follow_plain(ctx: &KnaixContext, interval: Duration) -> Result<()> {
+fn filter_snapshot_node(snap: &mut Snapshot, node_id: Option<&str>) {
+    if let Some(target) = node_id {
+        snap.nodes
+            .retain(|n| n.id == target || n.name == target || n.uuid.as_deref() == Some(target));
+    }
+}
+
+/// The pipe case: the same table, printed again on every interval until
+/// interrupted by SIGINT or SIGTERM.
+async fn follow_plain(ctx: &KnaixContext, interval: Duration, node_id: Option<&str>) -> Result<()> {
     let mut tick: u32 = 0;
     let mut previous: Option<Snapshot> = None;
+    let shutdown = crate::pool::shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         let mut current = snapshot(ctx, tick.is_multiple_of(DEEP_EVERY)).await?;
+        filter_snapshot_node(&mut current, node_id);
         if let Some(previous) = &previous {
             carry_forward(&mut current, previous);
         }
         println!("{}", plain_table(&current));
         previous = Some(current);
         tick = tick.wrapping_add(1);
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            _ = tokio::time::sleep(interval) => {}
+        }
     }
 }
 
@@ -935,6 +958,20 @@ mod tests {
         let mut tail = LogTail::new("local".to_string(), 100);
         tail.absorb(&lines(&["a", "b"]));
         assert_eq!(tail.lines.len(), 2);
+    }
+
+    #[test]
+    fn filter_snapshot_node_keeps_only_matching_node() {
+        let mut snap = Snapshot {
+            taken_at: "2026-12-10T00:00:00Z".into(),
+            nodes: vec![row_named("local", true), row_named("prod-1", false)],
+            hosted_unavailable: None,
+        };
+        filter_snapshot_node(&mut snap, None);
+        assert_eq!(snap.nodes.len(), 2);
+        filter_snapshot_node(&mut snap, Some("prod-1"));
+        assert_eq!(snap.nodes.len(), 1);
+        assert_eq!(snap.nodes[0].name, "prod-1");
     }
 
     fn row_named(name: &str, local: bool) -> NodeRow {

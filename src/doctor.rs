@@ -25,6 +25,26 @@ use reqwest::header::AUTHORIZATION;
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
+/// Strip ANSI CSI escape sequences so serialized JSON checks never leak raw
+/// terminal styling into scripts or support bundles.
+pub(crate) fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// How a single check came out.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Health {
@@ -193,9 +213,18 @@ pub async fn run(ctx: &KnaixContext, node_flag: Option<String>) -> Result<()> {
     let failure = verdict(&checks);
 
     if ctx.output_format == "json" {
+        let clean_checks = checks
+            .iter()
+            .map(|c| Check {
+                name: c.name,
+                health: c.health,
+                detail: strip_ansi(&c.detail),
+                remedy: c.remedy.as_deref().map(strip_ansi),
+            })
+            .collect();
         let report = Report {
             ok: failure.is_none(),
-            checks,
+            checks: clean_checks,
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -743,6 +772,15 @@ mod tests {
         ctx.config.ca_cert = Some("/no/such/root-ca.pem".into());
         let c = check_ca_cert(&ctx).unwrap();
         assert_eq!(c.health, Health::Fail(Code::Precondition));
+    }
+
+    #[test]
+    fn strip_ansi_removes_escape_sequences_for_json_output() {
+        assert_eq!(strip_ansi("plain text"), "plain text");
+        assert_eq!(
+            strip_ansi("run \x1b[36mknaix local up\x1b[0m now"),
+            "run knaix local up now"
+        );
     }
 
     /// Warnings are for things that do not stop a node answering, so a run that

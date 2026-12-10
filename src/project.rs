@@ -102,7 +102,8 @@ pub fn render(project: &Project) -> String {
     match &project.node {
         Some(node) => {
             out.push_str("# The node these commands address. A --node-id flag still wins.\n");
-            out.push_str(&format!("node = \"{}\"\n", node));
+            let quoted = serde_json::to_string(node).unwrap_or_else(|_| "\"\"".into());
+            out.push_str(&format!("node = {quoted}\n"));
         }
         None => {
             out.push_str("# The node these commands address. A --node-id flag still wins.\n");
@@ -121,7 +122,10 @@ fn render_globs(key: &str, globs: &[String]) -> String {
     if globs.is_empty() {
         return format!("# {key} = []\n");
     }
-    let items: Vec<String> = globs.iter().map(|g| format!("\"{}\"", g)).collect();
+    let items: Vec<String> = globs
+        .iter()
+        .map(|g| serde_json::to_string(g).unwrap_or_else(|_| "\"\"".into()))
+        .collect();
     format!("{key} = [{}]\n", items.join(", "))
 }
 
