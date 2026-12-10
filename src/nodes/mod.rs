@@ -43,8 +43,8 @@ pub use citations::{print_citations, print_source};
 #[cfg(test)]
 use documents::resolve_document;
 pub use documents::{
-    cat_document, checked_k, export_document, local_documents, remove_document, remove_superseded,
-    scope_to_documents, superseded_by,
+    cat_document, checked_k, export_all_documents, export_document, local_documents,
+    remove_document, remove_superseded, scope_to_documents, superseded_by,
 };
 #[cfg(test)]
 use memory::memory_file_path;

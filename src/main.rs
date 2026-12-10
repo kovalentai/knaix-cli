@@ -10,6 +10,7 @@ mod doctor;
 mod exit;
 mod fs_util;
 mod hardware;
+mod keys;
 mod local;
 mod login;
 mod markdown;
@@ -22,6 +23,7 @@ mod redact;
 mod repl;
 mod report;
 mod selftest;
+mod service;
 mod shell;
 mod start;
 mod stdin_arg;
@@ -183,11 +185,14 @@ enum Commands {
     /// browser, or a dashboard that cannot serve the sign-in page.
     Login {
         /// Sign in in the terminal instead of the browser
-        #[clap(long)]
+        #[clap(long, conflicts_with = "token_stdin")]
         no_browser: bool,
         /// The username to sign in as (asked for when omitted; --no-browser only)
         #[clap(long, short = 'u', requires = "no_browser")]
         username: Option<String>,
+        /// Read a session token from standard input for non-interactive CI/automation
+        #[clap(long, conflicts_with = "no_browser")]
+        token_stdin: bool,
     },
 
     /// Log out, removing the saved session from this machine
@@ -406,17 +411,21 @@ enum Commands {
         document: String,
     },
 
-    /// Write a document out to a file
+    /// Write a document (or the entire node corpus with --all) out to disk
     Export {
         /// The node to read from (falls back to the default)
         #[clap(short = 'n', long = "node-id", alias = "node")]
         node_id: Option<String>,
 
-        /// The document to export, by name or id
-        #[clap(name = "DOCUMENT")]
-        document: String,
+        /// The document to export, by name or id (omit when using --all)
+        #[clap(name = "DOCUMENT", required_unless_present = "all")]
+        document: Option<String>,
 
-        /// Where to write it (default: standard output)
+        /// Export every document on the node plus a SHA-256 manifest.json
+        #[clap(long, conflicts_with = "DOCUMENT")]
+        all: bool,
+
+        /// Destination path (file for single doc; directory or .tar.gz archive for --all)
         #[clap(long, value_name = "PATH")]
         out: Option<String>,
     },
@@ -442,7 +451,34 @@ enum Commands {
     },
 
     /// Show who is logged in, the default node, and the local node's state
-    Status,
+    Status {
+        /// Probe node readiness and exit 0 when healthy or 4 when unhealthy
+        #[clap(long)]
+        check: bool,
+
+        /// With --check, wait until the target node becomes healthy (up to --timeout)
+        #[clap(long, requires = "check")]
+        wait: bool,
+
+        /// Maximum seconds to wait with --check --wait (default: 30)
+        #[clap(long, default_value_t = 30, requires = "check", value_name = "SECS")]
+        timeout: u64,
+    },
+
+    /// Print CLI version, build target, and supported protocol versions
+    Version,
+
+    /// Manage API keys (kvk_) on a local or hosted node
+    Keys {
+        #[clap(subcommand)]
+        action: keys::KeysAction,
+    },
+
+    /// Generate or install OS service units (systemd, launchd) and Kubernetes manifests
+    Service {
+        #[clap(subcommand)]
+        action: service::ServiceAction,
+    },
 
     /// Show the active user, context, API URL, and auth source (exits 3 when logged out)
     Whoami,
@@ -976,6 +1012,18 @@ enum LocalAction {
         /// Restart the local node in place if it is already running (applies new startup flags)
         #[clap(long)]
         restart: bool,
+
+        /// Bind IP address for native mode (default: 127.0.0.1; use 0.0.0.0 inside containers/EKS)
+        #[clap(long, value_name = "IP")]
+        bind: Option<String>,
+
+        /// Run the native Node Runtime in the foreground (PID 1 / systemd / Kubernetes mode)
+        #[clap(long)]
+        foreground: bool,
+
+        /// Native OS sandbox policy (auto, native, container, or none)
+        #[clap(long, value_enum, default_value_t = local::native::SandboxMode::Auto)]
+        sandbox: local::native::SandboxMode,
     },
 
     /// Pick the model that answers, or auto-configure the best model for this machine's hardware
@@ -1036,6 +1084,39 @@ enum LocalAction {
 
     /// Show whether the local node is running and healthy
     Status,
+
+    /// Probe local node health and exit 0 when healthy or 4 when unavailable
+    Health {
+        /// Poll until the local node answers /health or --timeout expires
+        #[clap(long)]
+        wait: bool,
+
+        /// Maximum seconds to wait when --wait is set (default: 30)
+        #[clap(long, default_value_t = 30, value_name = "SECS")]
+        timeout: u64,
+    },
+
+    /// Create a verified .tar.gz backup of the local node store
+    Backup {
+        /// Destination .tar.gz archive path
+        #[clap(long, value_name = "ARCHIVE")]
+        out: std::path::PathBuf,
+
+        /// Snapshot without stopping a running native node first
+        #[clap(long)]
+        online: bool,
+    },
+
+    /// Atomically restore the local node store from a verified backup archive
+    Restore {
+        /// Path to a backup .tar.gz created by 'knaix local backup'
+        #[clap(value_name = "ARCHIVE")]
+        archive: std::path::PathBuf,
+
+        /// Skip the confirmation prompt
+        #[clap(short = 'y', long)]
+        yes: bool,
+    },
 
     /// Show the local node's logs
     Logs {
@@ -1277,8 +1358,44 @@ async fn run() -> Result<()> {
         }
     };
 
-    // Completions and shell-init print scripts to stdout and need neither
+    // Version and completions print directly to stdout and need neither
     // config I/O nor background network checks.
+    if let Commands::Version = command {
+        let target = option_env!("KNAIX_TARGET").unwrap_or("unknown");
+        let profile = option_env!("KNAIX_PROFILE").unwrap_or("unknown");
+        if cli.output == OutputFormat::Json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "target": target,
+                    "profile": profile,
+                    "protocols": {
+                        "a2a": 1,
+                        "kvrpc": 1,
+                        "nodeRuntime": format!("v{}", env!("CARGO_PKG_VERSION")),
+                    }
+                }))?
+            );
+        } else {
+            println!("{} {}", brand::wordmark(), env!("CARGO_PKG_VERSION"));
+            println!(
+                "  Target:   {} ({}/{})",
+                target,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            println!("  Profile:  {}", profile);
+            println!(
+                "  Protocol: a2a=1, kvrpc=1, nodeRuntime=v{}",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        return Ok(());
+    }
+
     if let Commands::Completions { shell } = command {
         let shell = match shell.or_else(clap_complete::Shell::from_env) {
             Some(s) => s,
@@ -1319,8 +1436,9 @@ async fn run() -> Result<()> {
                 | Commands::Cat { .. }
                 | Commands::Export { .. }
                 | Commands::Rm { .. }
-                | Commands::Status
+                | Commands::Status { .. }
                 | Commands::Whoami
+                | Commands::Keys { .. }
                 | Commands::Metrics { .. }
                 | Commands::Logs { .. }
                 | Commands::Top { .. }
@@ -1382,14 +1500,19 @@ async fn run() -> Result<()> {
         Commands::Login {
             no_browser,
             username,
+            token_stdin,
         } => {
-            if no_browser {
+            if token_stdin {
+                login::login_with_token_stdin(&ctx).await?;
+            } else if no_browser {
                 login::login_in_terminal(username).await?;
             } else {
                 login::login().await?;
             }
             // If a local node is running, connect it so it shows up right away.
-            local::connect_snapshot().await;
+            if !token_stdin {
+                local::connect_snapshot().await;
+            }
         }
         Commands::Logout => {
             // Best-effort disconnect while the token is still on disk.
@@ -1833,11 +1956,25 @@ async fn run() -> Result<()> {
         Commands::Export {
             node_id,
             document,
+            all,
             out,
         } => {
             let node_id = project_node(node_id, project.as_ref());
             if let Some(target) = nodes::resolve_target(&ctx, node_id).await? {
-                nodes::export_document(&ctx, &target, &document, out.as_deref()).await?;
+                if all {
+                    let Some(dest) = out.as_deref() else {
+                        return Err(anyhow!("--all requires --out <dir|archive.tar.gz>."))
+                            .coded(exit::Code::Usage);
+                    };
+                    nodes::export_all_documents(&ctx, &target, dest).await?;
+                } else {
+                    let doc = document
+                        .ok_or_else(|| {
+                            anyhow!("Name a document to export, or pass --all --out <path>.")
+                        })
+                        .coded(exit::Code::Usage)?;
+                    nodes::export_document(&ctx, &target, &doc, out.as_deref()).await?;
+                }
             }
         }
         Commands::Rm {
@@ -1850,7 +1987,65 @@ async fn run() -> Result<()> {
                 nodes::remove_document(&ctx, &target, &document, yes).await?;
             }
         }
-        Commands::Status => {
+        Commands::Status {
+            check,
+            wait,
+            timeout,
+        } => {
+            if check {
+                let target_id = project_node(None, project.as_ref());
+                let resolved = nodes::resolve_target(&ctx, target_id).await?;
+                match resolved {
+                    Some(nodes::Target::Local { .. }) | None => {
+                        local::health(ctx.output_format == "json", wait, timeout).await?;
+                    }
+                    Some(nodes::Target::Remote { uuid }) => {
+                        let token = ctx.get_token()?;
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+                        let url = format!("{}/api/instances/{}/health", ctx.config.api_url, uuid);
+                        loop {
+                            let healthy = ctx
+                                .client
+                                .get(&url)
+                                .bearer_auth(token)
+                                .send()
+                                .await
+                                .map(|r| r.status().is_success())
+                                .unwrap_or(false);
+                            if healthy {
+                                if ctx.output_format == "json" {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&serde_json::json!({
+                                            "healthy": true,
+                                            "nodeId": uuid,
+                                        }))?
+                                    );
+                                } else {
+                                    println!("ok ({uuid})");
+                                }
+                                break;
+                            }
+                            if !wait || std::time::Instant::now() >= deadline {
+                                if ctx.output_format == "json" {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&serde_json::json!({
+                                            "healthy": false,
+                                            "nodeId": uuid,
+                                        }))?
+                                    );
+                                }
+                                return Err(anyhow!("Node {uuid} is not healthy."))
+                                    .coded(exit::Code::Unavailable);
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let config = ctx.config.clone();
             let local = local::summarize();
             ctx.debug(&format!(
@@ -2112,6 +2307,13 @@ async fn run() -> Result<()> {
                 repl::run(&ctx, &target, options).await?;
             }
         }
+        Commands::Version => unreachable!("handled before config load"),
+        Commands::Keys { action } => {
+            keys::dispatch(&ctx, action, project.as_ref().and_then(|p| p.node.clone())).await?;
+        }
+        Commands::Service { action } => {
+            service::dispatch(action, ctx.output_format == "json")?;
+        }
         Commands::Local { action } => match action {
             LocalAction::Up {
                 port,
@@ -2125,11 +2327,15 @@ async fn run() -> Result<()> {
                 docker,
                 podman,
                 restart,
+                bind,
+                foreground,
+                sandbox,
             } => {
                 let mode =
                     local::resolve_launch_mode(native, container.as_deref(), docker, podman)?;
-                local::up_with_options(
+                local::up_configured(local::UpOptions {
                     port,
+                    bind,
                     model_url,
                     model,
                     mock,
@@ -2137,8 +2343,10 @@ async fn run() -> Result<()> {
                     pull,
                     mode,
                     restart,
-                    ctx.quiet || ctx.output_format == "json",
-                )
+                    foreground,
+                    sandbox,
+                    quiet: ctx.quiet || ctx.output_format == "json",
+                })
                 .await?
             }
             LocalAction::Setup {
@@ -2178,6 +2386,15 @@ async fn run() -> Result<()> {
             LocalAction::Reset { yes } => local::reset(yes).await?,
             LocalAction::Down { purge } => local::down(purge)?,
             LocalAction::Status => local::status(ctx.output_format == "json").await?,
+            LocalAction::Health { wait, timeout } => {
+                local::health(ctx.output_format == "json", wait, timeout).await?
+            }
+            LocalAction::Backup { out, online } => {
+                local::backup::backup(&out, online, ctx.output_format == "json").await?
+            }
+            LocalAction::Restore { archive, yes } => {
+                local::backup::restore(&archive, yes, ctx.output_format == "json").await?
+            }
             LocalAction::Logs { lines } => local::logs(lines, ctx.output_format == "json")?,
             LocalAction::Connect { daemon, worker } => local::connect(daemon, worker).await?,
             LocalAction::Disconnect => local::disconnect().await?,

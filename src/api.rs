@@ -571,6 +571,7 @@ mod tests {
             pid: None,
             data_dir: None,
             sandbox: None,
+            bind_host: None,
             model_url: None,
             model: None,
             remote_id: None,

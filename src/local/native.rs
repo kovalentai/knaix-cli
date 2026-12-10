@@ -197,9 +197,67 @@ fn verify_node_binary(bin: &Path) -> Result<()> {
 }
 
 /// Build the strict allowlisted environment for the native Node Runtime process.
+/// Sandbox mode preference for the native local runtime.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxMode {
+    /// Use the host OS sandbox (sandbox-exec / bwrap), or container mode inside pods/containers
+    #[default]
+    Auto,
+    /// Require the host OS sandbox (fail closed if unavailable)
+    Native,
+    /// Rely on container/pod isolation (skip nested bwrap/sandbox-exec inside EKS/Docker)
+    Container,
+    /// Disable OS sandboxing explicitly
+    None,
+}
+
+/// Detect whether the CLI is running inside a Linux/OCI container or Kubernetes pod.
+pub fn running_in_container() -> bool {
+    std::env::var_os("KUBERNETES_SERVICE_HOST").is_some()
+        || Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+}
+
+/// Validate a bind IP address passed to `--bind`.
+pub fn validate_bind_host(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let parsed: std::net::IpAddr = trimmed
+        .parse()
+        .map_err(|_| {
+            anyhow!(
+                "Invalid bind address '{raw}'. Pass an IP address such as 127.0.0.1 or 0.0.0.0."
+            )
+        })
+        .coded(Code::Usage)?;
+    Ok(parsed.to_string())
+}
+
+/// Build the allowlisted environment passed to the native Node Runtime process.
 /// Deliberately drops ambient cloud credentials, SSH vars, and Knaix tokens.
+#[cfg(test)]
 pub fn build_native_env(
     port: u16,
+    instance_id: &str,
+    data_path: &Path,
+    model_url: Option<&str>,
+    model: Option<&str>,
+    generation_timeout_ms: u64,
+) -> Vec<(String, String)> {
+    build_native_env_with_bind(
+        port,
+        "127.0.0.1",
+        instance_id,
+        data_path,
+        model_url,
+        model,
+        generation_timeout_ms,
+    )
+}
+
+/// Build the allowlisted environment with an explicit `BIND_HOST`.
+pub fn build_native_env_with_bind(
+    port: u16,
+    bind_host: &str,
     instance_id: &str,
     data_path: &Path,
     model_url: Option<&str>,
@@ -209,8 +267,7 @@ pub fn build_native_env(
     let mut env = vec![
         ("NODE_ENV".into(), "production".into()),
         ("PORT".into(), port.to_string()),
-        // Fail-closed loopback binding per ADR 0017.
-        ("BIND_HOST".into(), "127.0.0.1".into()),
+        ("BIND_HOST".into(), bind_host.to_string()),
         ("A2A_AUTH_DISABLED".into(), "true".into()),
         ("KB_INSTANCE_ID".into(), instance_id.to_string()),
         ("DATA_DIR".into(), data_path.to_string_lossy().into_owned()),
@@ -261,79 +318,125 @@ pub fn build_native_env(
     env
 }
 
-/// Spawn the native Node Runtime detached with stdout/stderr logged to
-/// `~/.knaix/local-native.log`, returning its OS process ID and active sandbox mode.
-pub fn spawn_native(
-    layout: &NativeRuntimeLayout,
-    port: u16,
-    instance_id: &str,
-    data_path: &Path,
-    model_url: Option<&str>,
-    model: Option<&str>,
-    generation_timeout_ms: u64,
-) -> Result<(u32, &'static str)> {
-    let log_file_path = log_path();
-    if let Some(parent) = log_file_path.parent() {
-        create_private_dir(parent)?;
-    }
-    let mut log_opts = OpenOptions::new();
-    log_opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        log_opts.mode(0o600);
-    }
-    let stdout_file = log_opts
-        .open(&log_file_path)
-        .context("Could not open native runtime log file")?;
-    let stderr_file = stdout_file.try_clone()?;
+/// Options for launching the native Node Runtime process.
+pub struct NativeSpawnConfig<'a> {
+    pub port: u16,
+    pub bind_host: &'a str,
+    pub instance_id: &'a str,
+    pub data_path: &'a Path,
+    pub model_url: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub generation_timeout_ms: u64,
+    pub sandbox: SandboxMode,
+    pub foreground: bool,
+}
 
-    let env = build_native_env(
-        port,
-        instance_id,
-        data_path,
-        model_url,
-        model,
-        generation_timeout_ms,
+/// Spawn the native Node Runtime with explicit bind address, sandbox policy,
+/// and foreground/detached stdio handling.
+pub fn spawn_native_configured(
+    layout: &NativeRuntimeLayout,
+    cfg: &NativeSpawnConfig<'_>,
+) -> Result<(std::process::Child, &'static str)> {
+    let env = build_native_env_with_bind(
+        cfg.port,
+        cfg.bind_host,
+        cfg.instance_id,
+        cfg.data_path,
+        cfg.model_url,
+        cfg.model,
+        cfg.generation_timeout_ms,
     );
 
-    let allow_remote_model_outbound = model_url.is_some_and(|raw| {
+    let allow_remote_model_outbound = cfg.model_url.is_some_and(|raw| {
         url::Url::parse(raw)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .is_some_and(|h| !matches!(h.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1"))
     });
 
-    let sandbox_paths = crate::device::sandbox::NativeNodeSandboxPaths {
-        node_bin: &layout.node_bin,
-        entry_script: &layout.entry_script,
-        runtime_dir: &layout.runtime_dir,
-        data_dir: data_path,
-        allow_remote_model_outbound,
+    let effective_sandbox = match cfg.sandbox {
+        SandboxMode::Auto if running_in_container() => SandboxMode::Container,
+        other => other,
     };
-    let plan = crate::device::sandbox::choose_native_node_sandbox(&sandbox_paths, &env);
-    let sandbox_mode = plan.mode;
 
-    let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args)
+    let (program, args, child_env, sandbox_mode): (
+        PathBuf,
+        Vec<String>,
+        Vec<(String, String)>,
+        &'static str,
+    ) = match effective_sandbox {
+        SandboxMode::Container => (
+            layout.node_bin.clone(),
+            vec![layout.entry_script.to_string_lossy().into_owned()],
+            env,
+            "container",
+        ),
+        SandboxMode::None => (
+            layout.node_bin.clone(),
+            vec![layout.entry_script.to_string_lossy().into_owned()],
+            env,
+            "none",
+        ),
+        SandboxMode::Auto | SandboxMode::Native => {
+            let sandbox_paths = crate::device::sandbox::NativeNodeSandboxPaths {
+                node_bin: &layout.node_bin,
+                entry_script: &layout.entry_script,
+                runtime_dir: &layout.runtime_dir,
+                data_dir: cfg.data_path,
+                allow_remote_model_outbound,
+            };
+            let plan = crate::device::sandbox::choose_native_node_sandbox(&sandbox_paths, &env);
+            if effective_sandbox == SandboxMode::Native && plan.mode == "direct" {
+                return Err(anyhow!(
+                    "Host OS sandbox (sandbox-exec / bwrap) is unavailable and --sandbox native requires it. \
+                     Use --sandbox container inside Kubernetes/Docker or --sandbox none to opt out explicitly."
+                ))
+                .coded(Code::Precondition);
+            }
+            (plan.program, plan.args, plan.env, plan.mode)
+        }
+    };
+
+    let mut cmd = Command::new(&program);
+    cmd.args(&args)
         .current_dir(&layout.runtime_dir)
         .env_clear()
-        .envs(plan.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file));
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Detach into its own process group so the native daemon survives
-        // invoking SSH sessions, CI steps, or subshells that reap their group.
-        cmd.process_group(0);
+        .envs(child_env)
+        .stdin(Stdio::null());
+
+    if cfg.foreground {
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    } else {
+        let log_file_path = log_path();
+        if let Some(parent) = log_file_path.parent() {
+            create_private_dir(parent)?;
+        }
+        let mut log_opts = OpenOptions::new();
+        log_opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            log_opts.mode(0o600);
+        }
+        let stdout_file = log_opts
+            .open(&log_file_path)
+            .context("Could not open native runtime log file")?;
+        let stderr_file = stdout_file.try_clone()?;
+        cmd.stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Detach into its own process group so the native daemon survives
+            // invoking SSH sessions, CI steps, or subshells that reap their group.
+            cmd.process_group(0);
+        }
     }
 
     let child = cmd
         .spawn()
         .context("Failed to launch native Node Runtime process")?;
-    Ok((child.id(), sandbox_mode))
+    Ok((child, sandbox_mode))
 }
 
 /// Whether a recorded native local node PID is still alive.
@@ -541,6 +644,7 @@ mod tests {
             pid: Some(std::process::id()),
             data_dir: Some(data.display().to_string()),
             sandbox: Some("sandbox-exec".into()),
+            bind_host: None,
             model_url: None,
             model: None,
             remote_id: None,
@@ -567,5 +671,10 @@ mod tests {
         fs::create_dir_all(&bad_dir).unwrap();
         fs::write(bad_dir.join("manifest.json"), "{bad json").unwrap();
         assert!(verify_manifest(&bad_dir).is_err());
+
+        assert_eq!(validate_bind_host(" 127.0.0.1 ").unwrap(), "127.0.0.1");
+        assert_eq!(validate_bind_host("0.0.0.0").unwrap(), "0.0.0.0");
+        assert!(validate_bind_host("not-an-ip").is_err());
+        let _ = running_in_container();
     }
 }
