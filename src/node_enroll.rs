@@ -1185,5 +1185,167 @@ mod tests {
             crate::exit::code_of(&read_enrollment_token(false, Some(&bad_file)).unwrap_err()),
             Code::Usage
         );
+
+        assert_eq!(NodeHealthStatus::Healthy.as_str(), "healthy");
+        assert_eq!(NodeHealthStatus::Degraded.as_str(), "degraded");
+        assert_eq!(NodeHealthStatus::Unhealthy.as_str(), "unhealthy");
+        assert_eq!(sanitize_env_value("abc\r\ndef"), "abcdef");
+    }
+
+    #[tokio::test]
+    async fn handles_api_errors_and_unreachable_health_probes_cleanly() {
+        let _home = crate::config::ScratchHome::new();
+        let err_body = json!({ "error": "forbidden_by_policy" });
+        let err_srv = crate::testing::fake_api(vec![
+            ("POST /api/nodes/enrollment-tokens", 403, err_body.clone()),
+            ("GET /api/nodes/enrollment-tokens", 403, err_body.clone()),
+            (
+                "DELETE /api/nodes/enrollment-tokens/tok-1",
+                403,
+                err_body.clone(),
+            ),
+            ("POST /api/nodes/enroll", 403, err_body.clone()),
+            ("POST /api/nodes/inst-err/heartbeat", 403, err_body.clone()),
+            ("POST /api/nodes/inst-err/deregister", 403, err_body),
+        ])
+        .await;
+
+        let mut ctx = KnaixContext::new("json".into());
+        ctx.config.api_url = err_srv.url.clone();
+        ctx.config.token = Some("tok-1".into());
+
+        // Token create/list/revoke surface API error codes cleanly.
+        assert_eq!(
+            crate::exit::code_of(
+                &dispatch(
+                    &ctx,
+                    NodeAction::Token {
+                        action: NodeTokenAction::Create {
+                            name: "t1".into(),
+                            runtime: NodeRuntimeKind::Ec2,
+                            max_uses: 1,
+                            expires_in: "15m".into(),
+                            labels: vec![],
+                        },
+                    },
+                )
+                .await
+                .unwrap_err()
+            ),
+            Code::Auth
+        );
+        assert_eq!(
+            crate::exit::code_of(
+                &dispatch(
+                    &ctx,
+                    NodeAction::Token {
+                        action: NodeTokenAction::List,
+                    },
+                )
+                .await
+                .unwrap_err()
+            ),
+            Code::Auth
+        );
+        assert_eq!(
+            crate::exit::code_of(
+                &dispatch(
+                    &ctx,
+                    NodeAction::Token {
+                        action: NodeTokenAction::Revoke {
+                            token_id: "tok-1".into(),
+                            yes: true,
+                        },
+                    },
+                )
+                .await
+                .unwrap_err()
+            ),
+            Code::Auth
+        );
+
+        // Enroll failure returns mapped status code; probe against unused port returns unhealthy.
+        let tok_file = _home.0.join("tok.txt");
+        std::fs::write(&tok_file, "kvne_test_secret_token").unwrap();
+        assert_eq!(
+            crate::exit::code_of(
+                &dispatch(
+                    &ctx,
+                    NodeAction::Enroll(Box::new(NodeEnrollArgs {
+                        token_stdin: false,
+                        token_file: Some(tok_file),
+                        name: Some("host-1".into()),
+                        runtime: Some(NodeRuntimeKind::Linux),
+                        port: 1,
+                        tailscale: TailscaleEnrollMode::Skip,
+                        tailscale_ip: None,
+                        magic_dns: None,
+                        provider: None,
+                        model: None,
+                        region: None,
+                        cluster: None,
+                        labels: vec![],
+                        write_env: None,
+                        api_url: None,
+                        if_not_enrolled: false,
+                        run: false,
+                        heartbeat_interval: 30,
+                    })),
+                )
+                .await
+                .unwrap_err()
+            ),
+            Code::Auth
+        );
+        assert_eq!(probe_local_runtime_health(&ctx, 1).await, "unhealthy");
+
+        // Signed request against error server returns Auth.
+        let state = EnrolledNodeState {
+            instance_id: "inst-err".into(),
+            client_id: "self-err".into(),
+            name: "err".into(),
+            runtime: "self-hosted".into(),
+            api_url: err_srv.url.clone(),
+            mesh_key: "c".repeat(64),
+            node_runtime_port: 1,
+            tailscale_mode: "none".into(),
+            tailscale_ip: None,
+            magic_dns_hostname: None,
+            heartbeat_path: "/api/nodes/inst-err/heartbeat".into(),
+            deregister_path: "/api/nodes/inst-err/deregister".into(),
+        };
+        save_state(&state).unwrap();
+        assert_eq!(
+            crate::exit::code_of(
+                &dispatch(
+                    &ctx,
+                    NodeAction::Run {
+                        once: true,
+                        interval: 30,
+                        tailscale_ip: None,
+                        magic_dns: None,
+                        health_status: None,
+                    },
+                )
+                .await
+                .unwrap_err()
+            ),
+            Code::Auth
+        );
+        assert_eq!(
+            crate::exit::code_of(
+                &dispatch(
+                    &ctx,
+                    NodeAction::Leave {
+                        reason: "test".into(),
+                        yes: true,
+                    },
+                )
+                .await
+                .unwrap_err()
+            ),
+            Code::Auth
+        );
+        clear_state().unwrap();
     }
 }
