@@ -46,6 +46,8 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 # through rustls, so it adds no new code to audit; a device never holds a
 # signing key.
 ring = "0.17"
+tar = { version = "0.4.46", default-features = false }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 
 # SIGPIPE back to the kernel at startup (see restore_sigpipe), and sysctl for
 # the machine's memory on macOS.

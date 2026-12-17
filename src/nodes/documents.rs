@@ -477,6 +477,182 @@ pub async fn export_document(
     Ok(())
 }
 
+/// Sanitize a document label into a safe relative filename inside `documents/`.
+fn safe_export_filename(raw: &str, seen: &mut std::collections::HashMap<String, usize>) -> String {
+    let base: String = raw
+        .replace('\\', "/")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .collect::<Vec<_>>()
+        .join("_");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let candidate = if cleaned.is_empty() || cleaned.starts_with('.') {
+        format!("document_{cleaned}")
+    } else {
+        cleaned
+    };
+
+    let count = seen.entry(candidate.to_lowercase()).or_insert(0);
+    *count += 1;
+    if *count == 1 {
+        candidate
+    } else if let Some((stem, ext)) = candidate.rsplit_once('.') {
+        format!("{stem}__{}.{ext}", *count)
+    } else {
+        format!("{candidate}__{}", *count)
+    }
+}
+
+/// Export every document on a node (plus a SHA-256 `manifest.json`) to either a
+/// directory or a gzipped tar archive (when `out_path` ends with `.tar.gz` or `.tgz`).
+pub async fn export_all_documents(
+    ctx: &KnaixContext,
+    target: &Target,
+    out_path: &str,
+) -> Result<()> {
+    use flate2::{write::GzEncoder, Compression};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::path::Path;
+
+    let documents = documents_of(ctx, target).await?;
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut entries: Vec<(String, Vec<u8>, serde_json::Value)> =
+        Vec::with_capacity(documents.len());
+
+    for doc in &documents {
+        let content = document_content(ctx, target, &doc.id).await?;
+        let raw_name = doc
+            .source
+            .as_ref()
+            .and_then(|s| s.name.as_deref())
+            .unwrap_or(&doc.id);
+        let file_name = safe_export_filename(raw_name, &mut seen);
+        let rel_path = format!("documents/{file_name}");
+        let bytes = content.into_bytes();
+        let digest = crate::fs_util::hex_encode(&Sha256::digest(&bytes));
+        let meta = serde_json::json!({
+            "id": doc.id,
+            "name": raw_name,
+            "file": rel_path,
+            "bytes": bytes.len(),
+            "sha256": digest,
+            "chunkCount": doc.chunk_count,
+            "createdAt": doc.created_at,
+        });
+        entries.push((rel_path, bytes, meta));
+    }
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let manifest = serde_json::json!({
+        "schemaVersion": 1,
+        "exportedAt": crate::keys::format_utc_rfc3339(now_secs),
+        "cliVersion": env!("CARGO_PKG_VERSION"),
+        "target": target.label(),
+        "documentCount": entries.len(),
+        "documents": entries.iter().map(|(_, _, m)| m.clone()).collect::<Vec<_>>(),
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+
+    let out = Path::new(out_path);
+    let lower = out_path.to_ascii_lowercase();
+    let is_archive = lower.ends_with(".tar.gz") || lower.ends_with(".tgz");
+
+    if is_archive {
+        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Could not create {}", parent.display()))?;
+        }
+        let tmp = out.with_extension(format!("export.{}.tmp", std::process::id()));
+        let write_result = (|| -> Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts
+                .open(&tmp)
+                .with_context(|| format!("Could not create {}", tmp.display()))?;
+            let gz = GzEncoder::new(file, Compression::default());
+            let mut tar = tar::Builder::new(gz);
+
+            let mut m_hdr = tar::Header::new_gnu();
+            m_hdr.set_size(manifest_bytes.len() as u64);
+            m_hdr.set_mode(0o600);
+            m_hdr.set_mtime(now_secs);
+            m_hdr.set_cksum();
+            tar.append_data(&mut m_hdr, "manifest.json", manifest_bytes.as_slice())?;
+
+            for (rel_path, bytes, _) in &entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(bytes.len() as u64);
+                hdr.set_mode(0o600);
+                hdr.set_mtime(now_secs);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, rel_path, bytes.as_slice())?;
+            }
+            let mut gz = tar.into_inner()?;
+            gz.flush()?;
+            let file = gz.finish()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        std::fs::rename(&tmp, out)
+            .with_context(|| format!("Could not move export archive to {}", out.display()))?;
+    } else {
+        let docs_dir = out.join("documents");
+        std::fs::create_dir_all(&docs_dir)
+            .with_context(|| format!("Could not create {}", docs_dir.display()))?;
+        crate::fs_util::write_private(&out.join("manifest.json"), &manifest_bytes)?;
+        for (rel_path, bytes, _) in &entries {
+            crate::fs_util::write_private(&out.join(rel_path), bytes)?;
+        }
+    }
+
+    let total_bytes: usize = entries.iter().map(|(_, b, _)| b.len()).sum();
+    if ctx.output_format == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "exported": entries.len(),
+                "bytes": total_bytes,
+                "out": out.display().to_string(),
+                "archive": is_archive,
+                "target": target.label(),
+            }))?
+        );
+    } else {
+        ctx.info(&format!(
+            "{} Exported {} {} ({} bytes) to {}",
+            "✓".green(),
+            entries.len(),
+            plural(entries.len(), "document", "documents"),
+            total_bytes,
+            out.display().to_string().bold()
+        ));
+    }
+    Ok(())
+}
+
 /// Remove a document from a node's knowledge base, by name or by id.
 ///
 /// Not undoable, so it confirms unless told not to, and states the count first:
