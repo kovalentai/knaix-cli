@@ -1018,10 +1018,24 @@ fn print_report(report: &SelfTestReport, floors: &Floors) {
         if unanswered.len() > 5 {
             println!("  {} and {} more", "-".dimmed(), unanswered.len() - 5);
         }
-        println!(
-            "  {}",
-            "A model that needs longer: knaix local up --generation-timeout <SECONDS>.".dimmed()
-        );
+        let runtime_unreachable = unanswered.iter().any(|u| {
+            u.error
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("not reachable"))
+        });
+        if runtime_unreachable {
+            println!(
+                "  {}",
+                "Start your local model runtime (for example, 'ollama serve') or run 'knaix local setup'."
+                    .dimmed()
+            );
+        } else {
+            println!(
+                "  {}",
+                "A model that needs longer: knaix local up --generation-timeout <SECONDS>."
+                    .dimmed()
+            );
+        }
     }
 
     let misses: Vec<&QuestionOutcome> = report

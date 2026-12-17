@@ -36,6 +36,9 @@ pub fn now_unix() -> u64 {
 pub struct PairingWindow {
     /// Raw hex enrollment secret used to verify enrollment HMACs.
     pub secret: String,
+    /// Optional short human-typable pairing code (`XXXX-XXXX`) for LAN joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     pub exp: i64,
 }
 
@@ -247,6 +250,7 @@ mod tests {
             plan_version: 1,
             pairing: Some(PairingWindow {
                 secret: "a".repeat(64),
+                code: Some("ABCD-2345".into()),
                 exp: 2_000_000_000,
             }),
             devices: vec![],
