@@ -282,7 +282,7 @@ mod tests {
         let enroll_body = serde_json::to_vec(&json!({
             "name": "worker-1",
             "endpoint": "127.0.0.1:50052",
-            "backend": "metal",
+            "backend": "cpu",
             "llama_build": llama::BUILD,
             "total_memory_bytes": 32_u64 << 30,
             "usable_memory_bytes": 24_u64 << 30,
@@ -307,7 +307,7 @@ mod tests {
             key_id: key.key_id().into(),
             public_pem: key.public_pem().into(),
             gateway_port: 0,
-            backend: "metal".into(),
+            backend: "cpu".into(),
             max_memory_bytes: None,
             enrolled_at: now_unix(),
         };
