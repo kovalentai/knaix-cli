@@ -1706,4 +1706,49 @@ mod tests {
         std::env::remove_var("KNAIX_POOL_DIR");
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn pool_join_helpers_and_usage_errors_fail_closed() {
+        assert_eq!(short_coord_display("10.0.0.145:50055"), "10.0.0.145");
+        assert_eq!(short_coord_display("10.0.0.145:50999"), "10.0.0.145:50999");
+        assert_eq!(short_coord_display("not-a-sock"), "not-a-sock");
+
+        assert_eq!(
+            normalize_coord_addr("10.0.0.145").unwrap(),
+            "10.0.0.145:50055"
+        );
+        assert_eq!(
+            normalize_coord_addr("http://192.168.1.10:50099/").unwrap(),
+            "192.168.1.10:50099"
+        );
+        assert!(normalize_coord_addr("8.8.8.8").is_err());
+
+        assert_eq!(
+            clean_hostname("MacBook-Pro.local\n").as_deref(),
+            Some("MacBook-Pro")
+        );
+        assert_eq!(clean_hostname("  .local  "), None);
+        assert!(!default_worker_name().is_empty());
+
+        // Usage errors for cmd_join fail closed before touching the network.
+        assert!(cmd_join(None, None, false, None, 50052, None, false)
+            .await
+            .is_err());
+        assert!(
+            cmd_join(None, Some("ABCD-2345"), false, None, 50052, None, false)
+                .await
+                .is_err()
+        );
+        assert!(cmd_join(
+            Some("10.0.0.145"),
+            Some("0000-0000"),
+            false,
+            None,
+            50052,
+            None,
+            false
+        )
+        .await
+        .is_err());
+    }
 }
