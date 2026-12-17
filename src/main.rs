@@ -1203,8 +1203,13 @@ async fn main() -> std::process::ExitCode {
                 //
                 // Auth as well as Unavailable: a machine with a node already
                 // running was being told to go and make an account.
+                let already_targeting_local = argv
+                    .iter()
+                    .any(|a| a == "local" || a == "-n=local" || a == "--node-id=local")
+                    || config::load_config().default_node_id.as_deref() == Some("local");
                 let worth_pointing_local =
                     matches!(code, exit::Code::Unavailable | exit::Code::Auth)
+                        && !already_targeting_local
                         && !matches!(
                             subcommand,
                             "login" | "trace" | "device" | "node" | "up" | "whoami"

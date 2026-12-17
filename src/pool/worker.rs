@@ -253,6 +253,7 @@ mod tests {
             plan_version: 1,
             pairing: Some(PairingWindow {
                 secret: secret.clone(),
+                code: None,
                 exp: now_unix() as i64 + 600,
             }),
             devices: vec![],
