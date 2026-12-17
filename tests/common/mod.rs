@@ -32,6 +32,7 @@ pub struct Run {
 pub struct Call {
     pub route: String,
     pub auth: Option<String>,
+    pub headers: HashMap<String, String>,
     /// The body as JSON, or null when it is not.
     pub body: Value,
     /// The body as it came, for one that is not JSON (a multipart upload).
@@ -83,6 +84,7 @@ pub fn server_answering(answer: impl Fn(&Call) -> (u16, String) + Send + 'static
             }
             let route = line.split(' ').take(2).collect::<Vec<_>>().join(" ");
             let (mut auth, mut length) = (None, 0usize);
+            let mut headers = HashMap::new();
             let mut read_failed = false;
             loop {
                 let mut header = String::new();
@@ -98,11 +100,13 @@ pub fn server_answering(answer: impl Fn(&Call) -> (u16, String) + Send + 'static
                     break;
                 }
                 let (name, value) = header.split_once(": ").unwrap_or((header, ""));
-                match name.to_ascii_lowercase().as_str() {
+                let lower = name.to_ascii_lowercase();
+                match lower.as_str() {
                     "authorization" => auth = Some(value.to_string()),
                     "content-length" => length = value.parse().unwrap_or(0),
                     _ => {}
                 }
+                headers.insert(lower, value.to_string());
             }
             if read_failed {
                 continue;
@@ -114,6 +118,7 @@ pub fn server_answering(answer: impl Fn(&Call) -> (u16, String) + Send + 'static
             let call = Call {
                 route,
                 auth,
+                headers,
                 body: serde_json::from_slice(&body).unwrap_or(Value::Null),
                 raw: String::from_utf8_lossy(&body).into_owned(),
             };

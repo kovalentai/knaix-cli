@@ -1,5 +1,5 @@
 //! `knaix service`: render, install, or remove OS service units and Kubernetes
-//! manifests for `knaix local`, `knaix device`, and `knaix pool`.
+//! manifests for `knaix local`, `knaix node`, `knaix device`, and `knaix pool`.
 //!
 //! Designed for GitOps and non-interactive DevOps automation: `knaix service print`
 //! outputs clean, deterministic systemd units, launchd plists, or hardened
@@ -16,6 +16,8 @@ use std::process::Command;
 pub enum ServiceTarget {
     /// Native local Node Runtime (`knaix local up --native --foreground`)
     Local,
+    /// Self-hosted enrolled EC2/EKS/Linux node (`knaix node run` / EKS Deployment)
+    Node,
     /// Hosted compute device daemon (`knaix device run`)
     Device,
     /// Account-free LAN pool coordinator (`knaix pool init --serve`)
@@ -26,6 +28,7 @@ impl ServiceTarget {
     pub fn as_str(&self) -> &'static str {
         match self {
             ServiceTarget::Local => "local",
+            ServiceTarget::Node => "node",
             ServiceTarget::Device => "device",
             ServiceTarget::Pool => "pool",
         }
@@ -226,6 +229,7 @@ fn target_args(spec: &ServiceSpec) -> Vec<String> {
             }
             args
         }
+        ServiceTarget::Node => vec!["node".into(), "run".into()],
         ServiceTarget::Device => vec!["device".into(), "run".into()],
         ServiceTarget::Pool => vec!["pool".into(), "init".into(), "--serve".into()],
     }
@@ -408,6 +412,159 @@ fn render_k8s_deployment(spec: &ServiceSpec) -> String {
             "            - name: LLAMA_MODEL_ID\n              value: \"{}\"\n",
             model.replace('"', "\\\"")
         ));
+    }
+    if spec.target == ServiceTarget::Node {
+        return format!(
+            "apiVersion: apps/v1\n\
+kind: Deployment\n\
+metadata:\n\
+  name: {name}\n\
+  namespace: {namespace}\n\
+  labels:\n\
+    app.kubernetes.io/name: {name}\n\
+    app.kubernetes.io/part-of: kovalent\n\
+spec:\n\
+  replicas: 1\n\
+  strategy:\n\
+    type: Recreate\n\
+  selector:\n\
+    matchLabels:\n\
+      app.kubernetes.io/name: {name}\n\
+  template:\n\
+    metadata:\n\
+      labels:\n\
+        app.kubernetes.io/name: {name}\n\
+    spec:\n\
+      terminationGracePeriodSeconds: 30\n\
+      securityContext:\n\
+        runAsNonRoot: true\n\
+        runAsUser: 1000\n\
+        fsGroup: 1000\n\
+        seccompProfile:\n\
+          type: RuntimeDefault\n\
+      initContainers:\n\
+        - name: knaix-enroll\n\
+          image: ghcr.io/kovalentai/knaix-cli:latest\n\
+          imagePullPolicy: IfNotPresent\n\
+          securityContext:\n\
+            allowPrivilegeEscalation: false\n\
+            readOnlyRootFilesystem: true\n\
+            capabilities:\n\
+              drop: [\"ALL\"]\n\
+          command:\n\
+            - knaix\n\
+            - node\n\
+            - enroll\n\
+            - --token-file\n\
+            - /var/run/secrets/knaix/token\n\
+            - --runtime\n\
+            - eks\n\
+            - --tailscale\n\
+            - sidecar\n\
+            - --port\n\
+            - \"{port}\"\n\
+            - --if-not-enrolled\n\
+            - --write-env\n\
+            - /var/run/knaix/node.env\n\
+          env:\n\
+            - name: KNAIX_CONFIG_DIR\n\
+              value: /var/run/knaix\n\
+            - name: KNAIX_NO_UPDATE_CHECK\n\
+              value: \"1\"\n\
+          volumeMounts:\n\
+            - name: enrollment-token\n\
+              mountPath: /var/run/secrets/knaix\n\
+              readOnly: true\n\
+            - name: run\n\
+              mountPath: /var/run/knaix\n\
+            - name: tmp\n\
+              mountPath: /tmp\n\
+      containers:\n\
+        - name: node-runtime\n\
+          image: {image}\n\
+          imagePullPolicy: IfNotPresent\n\
+          securityContext:\n\
+            allowPrivilegeEscalation: false\n\
+            readOnlyRootFilesystem: true\n\
+            capabilities:\n\
+              drop: [\"ALL\"]\n\
+          ports:\n\
+            - name: http\n\
+              containerPort: {port}\n\
+          env:\n\
+            - name: BIND_HOST\n\
+              value: \"{bind}\"\n\
+            - name: PORT\n\
+              value: \"{port}\"\n\
+            - name: DATA_DIR\n\
+              value: /var/lib/knaix/data\n\
+            - name: KNAIX_CONFIG_DIR\n\
+              value: /var/run/knaix\n\
+            - name: KNAIX_NO_UPDATE_CHECK\n\
+              value: \"1\"\n\
+{extra_env}\
+          readinessProbe:\n\
+            httpGet:\n\
+              path: /health\n\
+              port: http\n\
+            initialDelaySeconds: 5\n\
+            periodSeconds: 10\n\
+          livenessProbe:\n\
+            httpGet:\n\
+              path: /health?probe=liveness\n\
+              port: http\n\
+            initialDelaySeconds: 15\n\
+            periodSeconds: 20\n\
+          volumeMounts:\n\
+            - name: data\n\
+              mountPath: /var/lib/knaix/data\n\
+            - name: run\n\
+              mountPath: /var/run/knaix\n\
+            - name: tmp\n\
+              mountPath: /tmp\n\
+        - name: knaix-heartbeat\n\
+          image: ghcr.io/kovalentai/knaix-cli:latest\n\
+          imagePullPolicy: IfNotPresent\n\
+          securityContext:\n\
+            allowPrivilegeEscalation: false\n\
+            readOnlyRootFilesystem: true\n\
+            capabilities:\n\
+              drop: [\"ALL\"]\n\
+          command:\n\
+            - knaix\n\
+            - node\n\
+            - run\n\
+            - --interval\n\
+            - \"30\"\n\
+          env:\n\
+            - name: KNAIX_CONFIG_DIR\n\
+              value: /var/run/knaix\n\
+            - name: KNAIX_NO_UPDATE_CHECK\n\
+              value: \"1\"\n\
+          volumeMounts:\n\
+            - name: run\n\
+              mountPath: /var/run/knaix\n\
+            - name: tmp\n\
+              mountPath: /tmp\n\
+      volumes:\n\
+        - name: data\n\
+          persistentVolumeClaim:\n\
+            claimName: {name}-data\n\
+        - name: run\n\
+          emptyDir: {{}}\n\
+        - name: tmp\n\
+          emptyDir: {{}}\n\
+        - name: enrollment-token\n\
+          secret:\n\
+            secretName: {name}-enrollment\n\
+            defaultMode: 256\n",
+            name = spec.name,
+            namespace = spec.namespace,
+            image = spec.image,
+            port = spec.port,
+            bind = spec.bind,
+            extra_env = extra_env,
+        );
     }
     format!(
         "apiVersion: apps/v1\n\
@@ -754,6 +911,23 @@ mod tests {
         assert!(k8s.contains("readOnlyRootFilesystem: true"));
         assert!(k8s.contains("runAsNonRoot: true"));
         assert!(k8s.contains("path: /health?probe=liveness"));
+
+        let node_sys = render(
+            &sample_spec(ServiceFormat::SystemdSystem, ServiceTarget::Node),
+            exe,
+        );
+        assert!(node_sys.contains("ExecStart=/usr/local/bin/knaix node run"));
+        assert!(node_sys.contains("KillSignal=SIGTERM"));
+
+        let node_k8s = render(
+            &sample_spec(ServiceFormat::K8sDeployment, ServiceTarget::Node),
+            exe,
+        );
+        assert!(node_k8s.contains("initContainers:"));
+        assert!(node_k8s.contains("name: knaix-enroll"));
+        assert!(node_k8s.contains("--if-not-enrolled"));
+        assert!(node_k8s.contains("name: knaix-heartbeat"));
+        assert!(node_k8s.contains("secretName: knaix-local-enrollment"));
     }
 
     #[test]
