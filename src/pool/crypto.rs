@@ -401,4 +401,23 @@ mod tests {
         assert!(!hmac_verify("deadbeef", b"payload", "odd"));
         assert!(!hmac_verify("deadbeef", b"payload", "zzzz"));
     }
+
+    #[test]
+    fn pairing_code_generates_and_normalizes_unambiguous_codes() {
+        let code = random_pairing_code().unwrap();
+        assert_eq!(code.len(), 9);
+        assert_eq!(&code[4..5], "-");
+        assert_eq!(normalize_pairing_code(&code).unwrap(), code);
+        assert_eq!(
+            normalize_pairing_code(&format!(" {} ", code.replace('-', "").to_lowercase())).unwrap(),
+            code
+        );
+        // Ambiguous characters (0, 1, I, O) and wrong lengths must fail.
+        for bad in ["0000-0000", "1111-1111", "IIII-OOOO", "ABCD-EFG", ""] {
+            assert!(
+                normalize_pairing_code(bad).is_err(),
+                "expected {bad} to fail"
+            );
+        }
+    }
 }
