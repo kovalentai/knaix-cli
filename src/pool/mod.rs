@@ -15,9 +15,9 @@ pub mod worker;
 
 use crate::device::hardware::{self, Backend};
 use crate::device::llama;
+use crate::device::ticket::PinnedKey;
 use crate::exit::{Code, WithCode};
 use crate::nodes::KnaixContext;
-use crate::device::ticket::PinnedKey;
 use crate::pool::coordinator::{build_router, EnrollResponse, SharedCoordinator};
 use crate::pool::crypto::{
     hmac_sign, normalize_pairing_code, random_pairing_code, random_token, CoordinatorKey,
@@ -1572,9 +1572,17 @@ mod tests {
         cmd_models(true).unwrap();
 
         // Join as a worker against the live coordinator via token, short code, and --self.
-        cmd_join(Some(&token), None, false, Some("test-mac"), 50052, None, true)
-            .await
-            .unwrap();
+        cmd_join(
+            Some(&token),
+            None,
+            false,
+            Some("test-mac"),
+            50052,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
         cmd_join(
             Some(&listen_addr),
             Some(&short_code),

@@ -210,18 +210,13 @@ pub fn normalize_pairing_code(raw: &str) -> Result<String> {
         .filter(|c| !matches!(c, '-' | ' ' | '\t'))
         .map(|c| c.to_ascii_uppercase())
         .collect();
-    if cleaned.len() != 8
-        || !cleaned
-            .bytes()
-            .all(|b| PAIRING_CODE_ALPHABET.contains(&b))
-    {
+    if cleaned.len() != 8 || !cleaned.bytes().all(|b| PAIRING_CODE_ALPHABET.contains(&b)) {
         return Err(anyhow!(
             "Pairing code must be 8 characters formatted like XXXX-XXXX (letters and digits 2-9, excluding 0, 1, I, O)"
         ));
     }
     Ok(format!("{}-{}", &cleaned[..4], &cleaned[4..]))
 }
-
 
 /// SHA-256 hex digest of bytes (used for storing device tokens hashed at rest).
 pub fn sha256_hex(bytes: &[u8]) -> String {
