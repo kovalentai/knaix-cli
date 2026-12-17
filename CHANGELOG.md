@@ -2,6 +2,23 @@
 
 All notable changes to the Knaix CLI will be documented in this file.
 
+## [0.12.0] - 2026-12-16
+
+This release brings operator-grade workflows and pre-1.0 reliability to the CLI: non-interactive EC2/EKS node enrollment (`knaix node`), full-node document export (`knaix export --all`), local backup and restore (`knaix local backup` / `restore` / `health`), API key management (`knaix keys`), OS service and Kubernetes manifest generation (`knaix service`), short human-typable LAN pairing codes (`knaix pool join <lan-ip> --code XXXX-XXXX`), and coordinator self-join (`knaix pool join --self`). All existing flags and state files remain backward compatible.
+
+### Added
+
+- **Non-interactive self-hosted node enrollment (`knaix node`, ADR 0018).** Added `knaix node token create|list|revoke`, `knaix node enroll` (for EC2 user-data, Packer, and EKS deployments without storing human session JWTs on compute hosts), `knaix node status`, and `knaix node deregister`.
+- **Full-node export, local backup/restore, and health probes.** Added `knaix export --all --out <archive.tar.gz>` (exports every document with SHA-256 checksums), `knaix local backup`, `knaix local restore`, `knaix local health`, `knaix local up --foreground|--bind|--sandbox|--restart`, `knaix status --check`, and `knaix login --token-stdin`.
+- **API key management and service manifests (`knaix keys`, `knaix service`, `knaix version`).** Added `knaix keys create|list|revoke|rotate`, `knaix service print|install|uninstall` (generating deterministic systemd units, launchd plists, and hardened Kubernetes Deployment manifests for `local`, `node`, `device`, and `pool`), and `knaix version` (printing CLI, protocol, and runtime versions).
+- **Short LAN pairing codes and coordinator self-join (`knaix pool`).** Pairing windows now mint an 8-character unambiguous code (`XXXX-XXXX`, 40 bits of entropy, locked after 5 failed attempts) usable via `knaix pool join <lan-ip> --code XXXX-XXXX`, alongside the full offline-pinned `knaix-pair-1:...` token. Added `knaix pool join --self` so the coordinator machine can contribute its own memory in one command, plus real OS hostname detection (`$HOSTNAME`, `$COMPUTERNAME`, `hostname -s`) for default worker names.
+- **Global automation flags.** Added `--config-dir` (`KNAIX_CONFIG_DIR`), `--context` (`KNAIX_CONTEXT`), and `--no-project`, and standardized `-o/--output` (`text|json`), `-n/--node-id`, `-m/--model`, and `--ctx-size`.
+
+### Fixed
+
+- **Pre-1.0 reliability and fail-closed hardening.** Native local nodes and pool coordinator daemons now detach cleanly into their own process groups and handle `SIGTERM`; `KNAIX_CA_CERT` and unknown `--context` fail closed instead of falling back; `knaix start` and `knaix local setup --auto` automatically wire `default_node_id` to `local`; and Windows test servers and native health probes were hardened.
+- **CLI UX polish across `local`, `doctor`, and `selftest`.** Stopped native nodes no longer show a stale PID in `knaix local status`; `knaix doctor` groups identical `What to do:` remedies onto one line; `knaix local up` and `knaix selftest` detect unreachable local model runtimes and suggest starting the runtime (such as `ollama serve`); and `main.rs` suppresses the `Add -n local` note when the failing command already targeted `local`.
+
 ## [0.11.0] - 2026-12-07
 
 This release adds hardware-aware local model recommendations, a 4-step guided `knaix start` experience with optional Ollama setup, and unattended `--auto` model configuration for AWS EC2 user-data scripts and CI pipelines. All existing flags and `local.json` state files remain backward compatible.
