@@ -721,4 +721,85 @@ mod tests {
         std::env::remove_var("KNAIX_POOL_DIR");
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn short_code_enrollment_verifies_and_locks_out_after_five_failures() {
+        let client = reqwest::Client::new();
+        let body = serde_json::to_vec(&json!({
+            "name": "win-pc",
+            "endpoint": "192.168.1.40:50052",
+            "backend": "cuda",
+            "llama_build": "11669-620d222",
+            "total_memory_bytes": 24 * 1024 * 1024 * 1024u64,
+            "usable_memory_bytes": 20 * 1024 * 1024 * 1024u64,
+        }))
+        .unwrap();
+
+        // Coordinator with no short code active refuses code-mode enrollment with 403.
+        let (no_code_base, _) = spawn_test_coord(Some(PairingWindow {
+            secret: "b".repeat(64),
+            code: None,
+            exp: now_unix() as i64 + 600,
+        }))
+        .await;
+        let res = client
+            .post(format!("{no_code_base}/enroll"))
+            .header(
+                "x-knaix-signature",
+                crate::pool::crypto::hmac_sign("ABCD-2345", &body),
+            )
+            .header("x-knaix-pairing-mode", "code")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Valid short code succeeds and returns key_id + public_pem.
+        let (base, shared) = spawn_test_coord(Some(PairingWindow {
+            secret: "c".repeat(64),
+            code: Some("ABCD-2345".into()),
+            exp: now_unix() as i64 + 600,
+        }))
+        .await;
+        let ok = client
+            .post(format!("{base}/enroll"))
+            .header(
+                "x-knaix-signature",
+                crate::pool::crypto::hmac_sign("ABCD-2345", &body),
+            )
+            .header("x-knaix-pairing-mode", "code")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::CREATED);
+        let enrolled: EnrollResponse = ok.json().await.unwrap();
+        assert!(!enrolled.key_id.is_empty());
+        assert!(!enrolled.public_pem.is_empty());
+
+        // Four wrong codes return 401; the fifth closes the pairing window with 403.
+        let bad_sig = crate::pool::crypto::hmac_sign("WXYZ-6789", &body);
+        for attempt in 1..=4 {
+            let r = client
+                .post(format!("{base}/enroll"))
+                .header("x-knaix-signature", &bad_sig)
+                .header("x-knaix-pairing-mode", "code")
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        }
+        let locked = client
+            .post(format!("{base}/enroll"))
+            .header("x-knaix-signature", &bad_sig)
+            .header("x-knaix-pairing-mode", "code")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), StatusCode::FORBIDDEN);
+        assert!(shared.state.lock().unwrap().pairing.is_none());
+    }
 }
