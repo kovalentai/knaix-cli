@@ -73,6 +73,31 @@ pub fn parse_lan_endpoint(raw: &str) -> Result<SocketAddr> {
     Ok(addr)
 }
 
+/// Best-effort discovery of this machine's local private IP on the exact
+/// interface that routes to `peer_addr` (for example the coordinator's LAN IP),
+/// avoiding virtual Hyper-V, WSL, or Docker bridge adapters on multi-homed hosts.
+/// Falls back to [`detect_lan_ip`] when `peer_addr` cannot be probed.
+pub fn detect_lan_ip_for_peer(peer_addr: &str) -> IpAddr {
+    if let Ok(peer) = peer_addr.trim().parse::<SocketAddr>() {
+        let bind_unspecified = if peer.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        if let Ok(sock) = UdpSocket::bind(bind_unspecified) {
+            if sock.connect(peer).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    let ip = local.ip();
+                    if is_allowed_lan_ip(ip) && (!ip.is_loopback() || peer.ip().is_loopback()) {
+                        return ip;
+                    }
+                }
+            }
+        }
+    }
+    detect_lan_ip()
+}
+
 /// Best-effort discovery of this machine's primary private LAN IPv4 address
 /// without sending any packet. Falls back to `127.0.0.1` when no private LAN
 /// route is available.
@@ -158,5 +183,10 @@ mod tests {
     #[test]
     fn detect_lan_ip_always_returns_an_allowed_ip() {
         assert!(is_allowed_lan_ip(detect_lan_ip()));
+        assert_eq!(
+            detect_lan_ip_for_peer("127.0.0.1:50055"),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert!(is_allowed_lan_ip(detect_lan_ip_for_peer("not-a-peer")));
     }
 }
