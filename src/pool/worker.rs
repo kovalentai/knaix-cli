@@ -9,7 +9,7 @@ use crate::device::hardware;
 use crate::device::llama;
 use crate::device::ticket::PinnedKey;
 use crate::exit::{Code, WithCode};
-use crate::pool::net::{detect_lan_ip, is_allowed_lan_ip};
+use crate::pool::net::{detect_lan_ip, detect_lan_ip_for_peer, is_allowed_lan_ip};
 use crate::pool::state::{load_worker, WorkerState};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
@@ -84,6 +84,15 @@ pub fn resolve_worker_bind(bind: Option<&str>) -> Result<IpAddr> {
     }
 }
 
+/// Resolve the worker gateway bind IP for a given coordinator address
+/// (fail-closed on public addresses; prefers the NIC that routes to the coordinator).
+pub fn resolve_worker_bind_for_peer(bind: Option<&str>, coordinator_addr: &str) -> Result<IpAddr> {
+    match bind {
+        Some(_) => resolve_worker_bind(bind),
+        None => Ok(detect_lan_ip_for_peer(coordinator_addr)),
+    }
+}
+
 /// Build the `KVRPC/1` gateway configured for a LAN worker (pinned coordinator
 /// key, no Tailscale WhoIs requirement, optional loopback `rpc-server` port).
 pub fn build_lan_gateway(
@@ -130,7 +139,7 @@ async fn run_worker_with(
     as_json: bool,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    let ip = resolve_worker_bind(bind)?;
+    let ip = resolve_worker_bind_for_peer(bind, &worker.coordinator_addr)?;
     let gw_addr = SocketAddr::new(ip, worker.gateway_port);
     let (gw, _upstream) = build_lan_gateway(&worker, rpc_port)?;
     let listener = TcpListener::bind(gw_addr)

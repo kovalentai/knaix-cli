@@ -269,6 +269,9 @@ async fn enroll(
         enrolled_at: now,
     };
 
+    // Re-enrolling a machine on the same gateway endpoint replaces its stale
+    // device entry so `knaix pool ping` does not hit an obsolete device_id.
+    st.devices.retain(|d| d.endpoint != device.endpoint);
     st.devices.push(device);
     st.plan_version += 1;
     let pool_id = st.pool_id.clone();
@@ -777,6 +780,28 @@ mod tests {
         let enrolled: EnrollResponse = ok.json().await.unwrap();
         assert!(!enrolled.key_id.is_empty());
         assert!(!enrolled.public_pem.is_empty());
+
+        // Re-enrolling the same endpoint replaces the old entry instead of
+        // leaving a duplicate device_id behind.
+        let ok2 = client
+            .post(format!("{base}/enroll"))
+            .header(
+                "x-knaix-signature",
+                crate::pool::crypto::hmac_sign("ABCD-2345", &body),
+            )
+            .header("x-knaix-pairing-mode", "code")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok2.status(), StatusCode::CREATED);
+        let enrolled2: EnrollResponse = ok2.json().await.unwrap();
+        assert_ne!(enrolled2.device_id, enrolled.device_id);
+        {
+            let st = shared.state.lock().unwrap();
+            assert_eq!(st.devices.len(), 1);
+            assert_eq!(st.devices[0].device_id, enrolled2.device_id);
+        }
 
         // Four wrong codes return 401; the fifth closes the pairing window with 403.
         let bad_sig = crate::pool::crypto::hmac_sign("WXYZ-6789", &body);

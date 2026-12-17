@@ -24,7 +24,9 @@ use crate::pool::crypto::{
     PairingToken, TicketInput, DEFAULT_PAIRING_TTL_SECS, DEFAULT_TICKET_TTL_SECS,
 };
 use crate::pool::forward::{ping_worker, spawn_forwarder, ForwardTarget};
-use crate::pool::net::{detect_lan_ip, is_allowed_lan_ip, parse_lan_endpoint};
+use crate::pool::net::{
+    detect_lan_ip, detect_lan_ip_for_peer, is_allowed_lan_ip, parse_lan_endpoint,
+};
 use crate::pool::planner::{
     is_online, plan_pool, recommend_models, ModelSpec, GIB, WIFI_WARN_RTT_MS,
 };
@@ -779,7 +781,11 @@ pub async fn cmd_join(
     };
 
     let offer = hardware::detect(None, max_bytes)?;
-    let worker_ip = detect_lan_ip();
+    let coord_for_route = match &auth {
+        JoinAuth::Token(tok) => tok.coord.as_str(),
+        JoinAuth::Code { coord, .. } => coord.as_str(),
+    };
+    let worker_ip = detect_lan_ip_for_peer(coord_for_route);
     let worker_endpoint = SocketAddr::new(worker_ip, gateway_port).to_string();
     let worker_name = match name {
         Some(n) if !n.trim().is_empty() => n.trim().to_string(),
