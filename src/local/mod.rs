@@ -993,10 +993,18 @@ async fn warm_up(node: &LocalNode, quiet: bool) {
                 "Warning:".yellow(),
                 why
             );
-            println!(
-                "  Questions will fail until this is fixed. {} picks another model.",
-                "knaix local setup".cyan()
-            );
+            if why.to_ascii_lowercase().contains("not reachable") {
+                println!(
+                    "  Start your local model runtime (for example, {}) or run {} to pick another model.",
+                    "ollama serve".cyan(),
+                    "knaix local setup".cyan()
+                );
+            } else {
+                println!(
+                    "  Questions will fail until this is fixed. {} picks another model.",
+                    "knaix local setup".cyan()
+                );
+            }
         }
         // Said, not silent. The node is fine and the only cost is that the
         // first question pays what this was meant to absorb -- but printing
@@ -1483,9 +1491,9 @@ pub async fn status(json: bool) -> Result<()> {
         table.add_row(vec![
             "Engine".dimmed().to_string(),
             match n.engine {
-                LocalEngine::Native => match live_pid {
-                    Some(pid) => format!("native (pid {pid})"),
-                    None => "native".to_string(),
+                LocalEngine::Native => match (running, live_pid) {
+                    (true, Some(pid)) => format!("native (pid {pid})"),
+                    _ => "native".to_string(),
                 },
                 LocalEngine::Container => {
                     let rt = n.container_runtime.unwrap_or(ContainerRuntime::Docker);

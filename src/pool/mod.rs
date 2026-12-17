@@ -15,12 +15,13 @@ pub mod worker;
 
 use crate::device::hardware::{self, Backend};
 use crate::device::llama;
+use crate::device::ticket::PinnedKey;
 use crate::exit::{Code, WithCode};
 use crate::nodes::KnaixContext;
 use crate::pool::coordinator::{build_router, EnrollResponse, SharedCoordinator};
 use crate::pool::crypto::{
-    hmac_sign, random_token, CoordinatorKey, PairingToken, TicketInput, DEFAULT_PAIRING_TTL_SECS,
-    DEFAULT_TICKET_TTL_SECS,
+    hmac_sign, normalize_pairing_code, random_pairing_code, random_token, CoordinatorKey,
+    PairingToken, TicketInput, DEFAULT_PAIRING_TTL_SECS, DEFAULT_TICKET_TTL_SECS,
 };
 use crate::pool::forward::{ping_worker, spawn_forwarder, ForwardTarget};
 use crate::pool::net::{detect_lan_ip, is_allowed_lan_ip, parse_lan_endpoint};
@@ -93,10 +94,18 @@ pub enum PoolAction {
         revoke: bool,
     },
 
-    /// Join an existing local LAN pool using a coordinator pairing token
+    /// Join an existing local LAN pool using a pairing code, token, or --self on the coordinator
     Join {
-        /// Pairing token printed by 'knaix pool init' or 'knaix pool pair'
-        token: String,
+        /// Coordinator LAN address (with --code) or full 'knaix-pair-1:...' token
+        token: Option<String>,
+
+        /// Short pairing code (XXXX-XXXX) printed by 'knaix pool init' or 'knaix pool pair'
+        #[clap(long, conflicts_with = "join_self")]
+        code: Option<String>,
+
+        /// Enroll this coordinator machine itself as a worker in its own pool
+        #[clap(long = "self", conflicts_with = "token")]
+        join_self: bool,
 
         /// Friendly name for this worker machine
         #[clap(long)]
@@ -187,12 +196,16 @@ pub async fn dispatch(ctx: &KnaixContext, action: PoolAction) -> Result<()> {
         PoolAction::Pair { ttl, revoke } => cmd_pair(ttl, revoke, as_json),
         PoolAction::Join {
             token,
+            code,
+            join_self,
             name,
             port,
             max_memory,
         } => {
             cmd_join(
-                &token,
+                token.as_deref(),
+                code.as_deref(),
+                join_self,
                 name.as_deref(),
                 port,
                 max_memory.as_deref(),
@@ -237,6 +250,31 @@ fn resolve_bind_ip(bind: Option<&str>) -> Result<IpAddr> {
     }
 }
 
+fn short_coord_display(listen_addr: &str) -> String {
+    if let Ok(sock) = listen_addr.parse::<SocketAddr>() {
+        if sock.port() == DEFAULT_COORDINATOR_PORT {
+            return sock.ip().to_string();
+        }
+    }
+    listen_addr.to_string()
+}
+
+fn normalize_coord_addr(raw: &str) -> Result<String> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| raw.trim().strip_prefix("https://"))
+        .unwrap_or(raw.trim())
+        .trim_end_matches('/');
+    let candidate = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        SocketAddr::new(ip, DEFAULT_COORDINATOR_PORT).to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let sock = parse_lan_endpoint(&candidate)?;
+    Ok(sock.to_string())
+}
+
 fn make_pairing_token(
     state: &CoordinatorState,
     ttl_secs: i64,
@@ -246,6 +284,7 @@ fn make_pairing_token(
         return Err(anyhow!("Pairing TTL must be between 1 and 86400 seconds"));
     }
     let secret = random_token("")?;
+    let code = random_pairing_code()?;
     let exp = now as i64 + ttl_secs;
     let tok = PairingToken {
         v: 1,
@@ -256,7 +295,14 @@ fn make_pairing_token(
         exp,
     };
     let encoded = tok.encode()?;
-    Ok((PairingWindow { secret, exp }, encoded))
+    Ok((
+        PairingWindow {
+            secret,
+            code: Some(code),
+            exp,
+        },
+        encoded,
+    ))
 }
 
 pub async fn cmd_init(
@@ -329,6 +375,10 @@ pub async fn cmd_init(
 
     save_coordinator(&state)?;
 
+    let short_coord = short_coord_display(&state.listen_addr);
+    let pairing_code = window.code.as_deref().unwrap_or("");
+    let short_join_cmd = format!("knaix pool join {short_coord} --code {pairing_code}");
+
     if as_json {
         println!(
             "{}",
@@ -338,9 +388,11 @@ pub async fn cmd_init(
                 "listen_addr": state.listen_addr,
                 "key_id": key.key_id(),
                 "coord_build": state.coord_build,
+                "pairing_code": window.code,
                 "pairing_token": encoded,
                 "pairing_expires_at": window.exp,
                 "daemon_pid": spawned_pid,
+                "short_join_command": short_join_cmd,
                 "join_command": format!("knaix pool join {encoded}"),
             }))?
         );
@@ -359,8 +411,17 @@ pub async fn cmd_init(
             );
         }
         println!();
-        println!("Run this on another machine on the same LAN to join:");
-        println!("  {}", format!("knaix pool join {encoded}").cyan());
+        println!("Join from another machine on the same LAN (short code):");
+        println!("  {}", short_join_cmd.cyan());
+        println!();
+        println!("Or copy-paste the full pinned token:");
+        println!("  {}", format!("knaix pool join {encoded}").dimmed());
+        println!();
+        println!(
+            "To also contribute this machine's memory to the pool, run {} then {}.",
+            "knaix pool join --self".cyan(),
+            "knaix pool worker".cyan()
+        );
         if !serve && !daemon {
             println!();
             println!(
@@ -581,34 +642,75 @@ pub fn cmd_pair(ttl_secs: i64, revoke: bool, as_json: bool) -> Result<()> {
     state.pairing = Some(window.clone());
     save_coordinator(&state)?;
 
+    let short_coord = short_coord_display(&state.listen_addr);
+    let pairing_code = window.code.as_deref().unwrap_or("");
+    let short_join_cmd = format!("knaix pool join {short_coord} --code {pairing_code}");
+
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "pool_id": state.pool_id,
+                "pairing_code": window.code,
                 "pairing_token": encoded,
                 "pairing_expires_at": window.exp,
+                "short_join_command": short_join_cmd,
                 "join_command": format!("knaix pool join {encoded}"),
             }))?
         );
     } else {
-        println!("Fresh pairing token (valid for {}s):", ttl_secs);
-        println!("  {}", format!("knaix pool join {encoded}").cyan());
+        println!("Fresh pairing code (valid for {}s):", ttl_secs);
+        println!("  {}", short_join_cmd.cyan());
+        println!();
+        println!("Or copy-paste the full pinned token:");
+        println!("  {}", format!("knaix pool join {encoded}").dimmed());
     }
     Ok(())
 }
 
+fn clean_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(".local").trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn default_worker_name() -> String {
-    if let Ok(h) = std::env::var("HOSTNAME") {
-        if !h.trim().is_empty() {
-            return h.trim().to_string();
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(h) = std::env::var(var) {
+            if let Some(clean) = clean_hostname(&h) {
+                return clean;
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(out) = std::process::Command::new("hostname").arg("-s").output() {
+        if out.status.success() {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                if let Some(clean) = clean_hostname(&s) {
+                    return clean;
+                }
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").output() {
+        if out.status.success() {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                if let Some(clean) = clean_hostname(&s) {
+                    return clean;
+                }
+            }
         }
     }
     "lan-worker".to_string()
 }
 
 pub async fn cmd_join(
-    raw_token: &str,
+    raw_token: Option<&str>,
+    raw_code: Option<&str>,
+    join_self: bool,
     name: Option<&str>,
     gateway_port: u16,
     max_memory: Option<&str>,
@@ -618,7 +720,59 @@ pub async fn cmd_join(
         return Err(anyhow!("Worker gateway port must be non-zero"));
     }
     let now = now_unix();
-    let token = PairingToken::decode(raw_token, now as i64)?;
+
+    enum JoinAuth {
+        Token(PairingToken),
+        Code { coord: String, code: String },
+    }
+
+    let auth = if join_self {
+        let mut state = load_coordinator()?
+            .ok_or_else(|| {
+                anyhow!(
+                    "No local pool coordinator initialized on this machine. Run 'knaix pool init --daemon' first."
+                )
+            })
+            .coded(Code::Precondition)?;
+        let active_secret = match &state.pairing {
+            Some(p) if p.exp >= now as i64 => p.secret.clone(),
+            _ => {
+                let (window, _) = make_pairing_token(&state, DEFAULT_PAIRING_TTL_SECS, now)?;
+                let sec = window.secret.clone();
+                state.pairing = Some(window);
+                save_coordinator(&state)?;
+                sec
+            }
+        };
+        JoinAuth::Token(PairingToken {
+            v: 1,
+            coord: state.listen_addr,
+            key_id: state.key_id,
+            pub_pem: state.public_pem,
+            secret: active_secret,
+            exp: now as i64 + DEFAULT_PAIRING_TTL_SECS,
+        })
+    } else if let Some(code_raw) = raw_code {
+        let coord_raw = raw_token
+            .ok_or_else(|| {
+                anyhow!(
+                    "Provide the coordinator LAN address with --code, e.g. 'knaix pool join 10.0.0.145 --code XXXX-XXXX'"
+                )
+            })
+            .coded(Code::Usage)?;
+        let coord = normalize_coord_addr(coord_raw).coded(Code::Usage)?;
+        let code = normalize_pairing_code(code_raw).coded(Code::Usage)?;
+        JoinAuth::Code { coord, code }
+    } else if let Some(tok_raw) = raw_token {
+        let token = PairingToken::decode(tok_raw, now as i64)?;
+        JoinAuth::Token(token)
+    } else {
+        return Err(anyhow!(
+            "Pass a pairing token, '<lan-ip> --code XXXX-XXXX', or '--self' on the coordinator machine."
+        ))
+        .coded(Code::Usage);
+    };
+
     let max_bytes = match max_memory {
         Some(raw) => Some(hardware::parse_size(raw)?),
         None => None,
@@ -641,9 +795,19 @@ pub async fn cmd_join(
         "total_memory_bytes": offer.total_bytes,
         "usable_memory_bytes": offer.usable_bytes,
     }))?;
-    let sig = hmac_sign(&token.secret, &payload);
 
-    let url = format!("http://{}/enroll", token.coord);
+    let (coord_addr, sig, pairing_mode, pinned_token) = match auth {
+        JoinAuth::Token(tok) => {
+            let sig = hmac_sign(&tok.secret, &payload);
+            (tok.coord.clone(), sig, "token", Some(tok))
+        }
+        JoinAuth::Code { coord, code } => {
+            let sig = hmac_sign(&code, &payload);
+            (coord, sig, "code", None)
+        }
+    };
+
+    let url = format!("http://{coord_addr}/enroll");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?;
@@ -651,10 +815,19 @@ pub async fn cmd_join(
         .post(&url)
         .header("content-type", "application/json")
         .header("x-knaix-signature", sig)
+        .header("x-knaix-pairing-mode", pairing_mode)
         .body(payload)
         .send()
         .await
-        .with_context(|| format!("Could not reach coordinator at http://{}", token.coord))?;
+        .with_context(|| {
+            if join_self {
+                format!(
+                    "Could not reach local coordinator at http://{coord_addr}. Start it first with 'knaix pool init --daemon' (or '--serve')."
+                )
+            } else {
+                format!("Could not reach coordinator at http://{coord_addr}")
+            }
+        })?;
 
     if !res.status().is_success() {
         let status = res.status();
@@ -676,13 +849,34 @@ pub async fn cmd_join(
         .await
         .context("Coordinator returned an invalid enrollment response")?;
 
+    let (key_id, public_pem) = match pinned_token {
+        Some(tok) => (tok.key_id, tok.pub_pem),
+        None => {
+            if enrolled.public_pem.is_empty() || enrolled.key_id.is_empty() {
+                return Err(anyhow!(
+                    "Coordinator did not return a public key for short-code enrollment; upgrade the coordinator or use the full pairing token"
+                ));
+            }
+            let pinned = PinnedKey::from_pem(&enrolled.public_pem)
+                .context("Coordinator returned an invalid Ed25519 public key")?;
+            if pinned.key_id != enrolled.key_id {
+                return Err(anyhow!(
+                    "Coordinator key_id '{}' does not match its public key '{}'",
+                    enrolled.key_id,
+                    pinned.key_id
+                ));
+            }
+            (enrolled.key_id, enrolled.public_pem)
+        }
+    };
+
     let worker = WorkerState {
         device_id: enrolled.device_id.clone(),
         name: worker_name.clone(),
-        coordinator_addr: token.coord.clone(),
+        coordinator_addr: coord_addr.clone(),
         token: enrolled.token,
-        key_id: token.key_id.clone(),
-        public_pem: token.pub_pem,
+        key_id: key_id.clone(),
+        public_pem,
         gateway_port,
         backend: backend_str.to_string(),
         max_memory_bytes: max_bytes,
@@ -698,22 +892,27 @@ pub async fn cmd_join(
                 "device_id": enrolled.device_id,
                 "pool_id": enrolled.pool_id,
                 "name": worker_name,
-                "coordinator": token.coord,
+                "coordinator": coord_addr,
                 "gateway_endpoint": worker_endpoint,
-                "key_id": token.key_id,
+                "key_id": key_id,
                 "backend": backend_str,
                 "usable_memory_bytes": offer.usable_bytes,
             }))?
         );
     } else {
         println!("{} {}", "Joined LAN pool:".green().bold(), enrolled.pool_id);
-        println!("  Device ID:    {}", enrolled.device_id);
-        println!("  Coordinator:  {} (key {})", token.coord, token.key_id);
+        println!("  Device:       {} ({})", worker_name, enrolled.device_id);
+        println!("  Coordinator:  {} (key {})", coord_addr, key_id);
         println!("  Gateway:      {}", worker_endpoint);
         println!(
             "  Hardware:     {} ({:.1} GiB usable)",
             backend_str,
             offer.usable_bytes as f64 / GIB as f64
+        );
+        println!();
+        println!(
+            "Next: run {} to start serving this machine's memory.",
+            "knaix pool worker".cyan()
         );
     }
     Ok(())
@@ -767,9 +966,10 @@ pub fn cmd_ls(as_json: bool) -> Result<()> {
 
     if state.devices.is_empty() {
         println!(
-            "No devices enrolled in '{}' yet. Run {} to print a join command.",
+            "No devices enrolled in '{}' yet. Run {} to join another machine, or {} to enroll this machine.",
             state.name,
-            "knaix pool pair".cyan()
+            "knaix pool pair".cyan(),
+            "knaix pool join --self".cyan()
         );
         return Ok(());
     }
@@ -1321,7 +1521,9 @@ mod tests {
         assert!(cmd_init("desk", None, 50055, 0, false, false, false)
             .await
             .is_err());
-        assert!(cmd_join("bad", None, 0, None, false).await.is_err());
+        assert!(cmd_join(Some("bad"), None, false, None, 0, None, false)
+            .await
+            .is_err());
 
         // Bind a real ephemeral coordinator port so `join` can enroll over loopback HTTP.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1344,6 +1546,8 @@ mod tests {
         .unwrap();
 
         let state = load_coordinator().unwrap().unwrap();
+        let short_code = state.pairing.as_ref().unwrap().code.clone().unwrap();
+        let listen_addr = state.listen_addr.clone();
         let token = PairingToken {
             v: 1,
             coord: state.listen_addr.clone(),
@@ -1367,11 +1571,30 @@ mod tests {
         cmd_models(false).unwrap();
         cmd_models(true).unwrap();
 
-        // Join as a worker against the live coordinator.
-        cmd_join(&token, Some("test-mac"), 50052, None, true)
-            .await
-            .unwrap();
-        cmd_join(&token, None, 50053, Some("8GiB"), false)
+        // Join as a worker against the live coordinator via token, short code, and --self.
+        cmd_join(
+            Some(&token),
+            None,
+            false,
+            Some("test-mac"),
+            50052,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        cmd_join(
+            Some(&listen_addr),
+            Some(&short_code),
+            false,
+            Some("code-mac"),
+            50053,
+            Some("8GiB"),
+            false,
+        )
+        .await
+        .unwrap();
+        cmd_join(None, None, true, Some("coord-self"), 50054, None, true)
             .await
             .unwrap();
 
