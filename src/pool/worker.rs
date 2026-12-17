@@ -114,6 +114,60 @@ pub fn build_lan_gateway(
     Ok((gw, upstream))
 }
 
+/// Search for an installed `ggml-rpc-server` (or legacy `rpc-server`) binary
+/// in `path_var` directories.
+fn find_rpc_server_in_paths(path_var: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["ggml-rpc-server.exe", "rpc-server.exe"]
+    } else {
+        &["ggml-rpc-server", "rpc-server"]
+    };
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Search for an installed `ggml-rpc-server` (or legacy `rpc-server`) binary
+/// in Knaix's managed llama install directory or on `PATH`.
+fn find_rpc_server_binary() -> Option<std::path::PathBuf> {
+    for variant in llama::VARIANTS {
+        if let Ok(path) = llama::verify(variant) {
+            return Some(path);
+        }
+    }
+    find_rpc_server_in_paths(std::env::var_os("PATH").as_deref())
+}
+
+/// Spawn a loopback-only RPC server binary on an ephemeral `127.0.0.1` port.
+fn spawn_rpc_server_at(bin: &std::path::Path) -> Option<(u16, std::process::Child)> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    drop(listener);
+
+    let child = std::process::Command::new(bin)
+        .args(["-H", "127.0.0.1", "-p", &port.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    Some((port, child))
+}
+
+/// Spawn a loopback-only `ggml-rpc-server` on an ephemeral `127.0.0.1` port so
+/// `knaix pool worker` can serve verified `KVRPC/1` tunnels out of the box.
+fn maybe_spawn_local_rpc_server() -> Option<(u16, std::process::Child)> {
+    let bin = find_rpc_server_binary()?;
+    spawn_rpc_server_at(&bin)
+}
+
 /// Run the LAN worker gateway and 15s heartbeat loop in the foreground.
 pub async fn run_worker(bind: Option<&str>, rpc_port: Option<u16>, as_json: bool) -> Result<()> {
     let worker = load_worker()?
@@ -121,14 +175,40 @@ pub async fn run_worker(bind: Option<&str>, rpc_port: Option<u16>, as_json: bool
             anyhow!("This machine is not enrolled in a local LAN pool. Run 'knaix pool join <token>' first.")
         })
         .coded(Code::Precondition)?;
-    run_worker_with(
+
+    let mut managed_rpc: Option<std::process::Child> = None;
+    let effective_rpc_port = match rpc_port {
+        Some(p) => Some(p),
+        None => match maybe_spawn_local_rpc_server() {
+            Some((port, child)) => {
+                managed_rpc = Some(child);
+                Some(port)
+            }
+            None => {
+                if !as_json {
+                    eprintln!(
+                        "Note: ggml-rpc-server not found on PATH; running in ping/heartbeat mode. Pass --rpc-port <port> or install ggml-rpc-server to serve tensors."
+                    );
+                }
+                None
+            }
+        },
+    };
+
+    let res = run_worker_with(
         worker,
         bind,
-        rpc_port,
+        effective_rpc_port,
         as_json,
         crate::pool::shutdown_signal(),
     )
-    .await
+    .await;
+
+    if let Some(mut child) = managed_rpc {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    res
 }
 
 /// Core worker loop with an injectable worker state and stop signal for testing.
@@ -396,5 +476,47 @@ mod tests {
 
         gw_task.abort();
         coord_task.abort();
+    }
+
+    #[test]
+    fn rpc_server_discovery_and_spawn_helpers_work() {
+        assert!(find_rpc_server_in_paths(None).is_none());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "knaix-rpc-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        assert!(find_rpc_server_in_paths(Some(tmp_dir.as_os_str())).is_none());
+
+        let bin_name = if cfg!(windows) {
+            "ggml-rpc-server.exe"
+        } else {
+            "ggml-rpc-server"
+        };
+        let fake_bin = tmp_dir.join(bin_name);
+        std::fs::write(&fake_bin, b"stub").unwrap();
+        assert_eq!(
+            find_rpc_server_in_paths(Some(tmp_dir.as_os_str())).as_deref(),
+            Some(fake_bin.as_path())
+        );
+
+        // Missing executable fails closed without panicking.
+        assert!(spawn_rpc_server_at(&tmp_dir.join("does-not-exist-rpc-bin")).is_none());
+
+        // Valid executable spawns on an ephemeral loopback port and cleans up cleanly.
+        let exe = std::env::current_exe().unwrap();
+        let (port, mut child) = spawn_rpc_server_at(&exe).expect("spawn current_exe");
+        assert!(port > 0);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Full auto-discovery helper works whether or not ggml-rpc-server is installed.
+        if let Some((_p, mut c)) = maybe_spawn_local_rpc_server() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

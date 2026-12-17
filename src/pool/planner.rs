@@ -355,6 +355,16 @@ const MODEL_CATALOG: &[CatalogEntry] = &[
     },
 ];
 
+/// Look up a curated catalog model by ID (case-insensitive) and return
+/// `(weights_gib, default_context_tokens)`.
+pub fn lookup_catalog_model(id: &str) -> Option<(f64, u64)> {
+    let needle = id.trim();
+    MODEL_CATALOG
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case(needle))
+        .map(|e| (e.weights_gib, e.context_tokens))
+}
+
 /// Evaluate which catalog models fit across the pool's online devices.
 pub fn recommend_models(devices: &[PoolDevice], coord_build: &str, now_unix: u64) -> MemoryAdvice {
     let online: Vec<&PoolDevice> = devices.iter().filter(|d| is_online(d, now_unix)).collect();
