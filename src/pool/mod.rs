@@ -120,6 +120,10 @@ pub enum PoolAction {
         /// Optional cap on accelerator memory offered (e.g. '24GiB')
         #[clap(long)]
         max_memory: Option<String>,
+
+        /// Override detected compute backend (metal, cuda, rocm, vulkan, or cpu to offer system RAM)
+        #[clap(long)]
+        backend: Option<String>,
     },
 
     /// Run the LAN worker KVRPC/1 gateway and 15s heartbeat loop in the foreground
@@ -203,6 +207,7 @@ pub async fn dispatch(ctx: &KnaixContext, action: PoolAction) -> Result<()> {
             name,
             port,
             max_memory,
+            backend,
         } => {
             cmd_join(
                 token.as_deref(),
@@ -211,6 +216,7 @@ pub async fn dispatch(ctx: &KnaixContext, action: PoolAction) -> Result<()> {
                 name.as_deref(),
                 port,
                 max_memory.as_deref(),
+                backend.as_deref(),
                 as_json,
             )
             .await
@@ -709,6 +715,7 @@ fn default_worker_name() -> String {
     "lan-worker".to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_join(
     raw_token: Option<&str>,
     raw_code: Option<&str>,
@@ -716,6 +723,7 @@ pub async fn cmd_join(
     name: Option<&str>,
     gateway_port: u16,
     max_memory: Option<&str>,
+    forced_backend: Option<&str>,
     as_json: bool,
 ) -> Result<()> {
     if gateway_port == 0 {
@@ -779,8 +787,12 @@ pub async fn cmd_join(
         Some(raw) => Some(hardware::parse_size(raw)?),
         None => None,
     };
+    let parsed_backend = match forced_backend {
+        Some(raw) => Some(Backend::parse(raw)?),
+        None => None,
+    };
 
-    let offer = hardware::detect(None, max_bytes)?;
+    let offer = hardware::detect(parsed_backend, max_bytes)?;
     let coord_for_route = match &auth {
         JoinAuth::Token(tok) => tok.coord.as_str(),
         JoinAuth::Code { coord, .. } => coord.as_str(),
@@ -1527,9 +1539,11 @@ mod tests {
         assert!(cmd_init("desk", None, 50055, 0, false, false, false)
             .await
             .is_err());
-        assert!(cmd_join(Some("bad"), None, false, None, 0, None, false)
-            .await
-            .is_err());
+        assert!(
+            cmd_join(Some("bad"), None, false, None, 0, None, None, false)
+                .await
+                .is_err()
+        );
 
         // Bind a real ephemeral coordinator port so `join` can enroll over loopback HTTP.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1577,13 +1591,14 @@ mod tests {
         cmd_models(false).unwrap();
         cmd_models(true).unwrap();
 
-        // Join as a worker against the live coordinator via token, short code, and --self.
+        // Join as a worker against the live coordinator via token, short code (--backend cpu), and --self.
         cmd_join(
             Some(&token),
             None,
             false,
             Some("test-mac"),
             50052,
+            None,
             None,
             true,
         )
@@ -1596,13 +1611,23 @@ mod tests {
             Some("code-mac"),
             50053,
             Some("8GiB"),
+            Some("cpu"),
             false,
         )
         .await
         .unwrap();
-        cmd_join(None, None, true, Some("coord-self"), 50054, None, true)
-            .await
-            .unwrap();
+        cmd_join(
+            None,
+            None,
+            true,
+            Some("coord-self"),
+            50054,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
 
         // Now ls, status, models, ping, plan, and promote reflect the enrolled workers.
         cmd_ls(false).unwrap();
@@ -1737,14 +1762,21 @@ mod tests {
         assert!(!default_worker_name().is_empty());
 
         // Usage errors for cmd_join fail closed before touching the network.
-        assert!(cmd_join(None, None, false, None, 50052, None, false)
+        assert!(cmd_join(None, None, false, None, 50052, None, None, false)
             .await
             .is_err());
-        assert!(
-            cmd_join(None, Some("ABCD-2345"), false, None, 50052, None, false)
-                .await
-                .is_err()
-        );
+        assert!(cmd_join(
+            None,
+            Some("ABCD-2345"),
+            false,
+            None,
+            50052,
+            None,
+            None,
+            false
+        )
+        .await
+        .is_err());
         assert!(cmd_join(
             Some("10.0.0.145"),
             Some("0000-0000"),
@@ -1752,6 +1784,19 @@ mod tests {
             None,
             50052,
             None,
+            None,
+            false
+        )
+        .await
+        .is_err());
+        assert!(cmd_join(
+            Some("10.0.0.145"),
+            Some("ABCD-2345"),
+            false,
+            None,
+            50052,
+            None,
+            Some("bogus-backend"),
             false
         )
         .await
