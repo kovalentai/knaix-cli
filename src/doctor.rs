@@ -694,18 +694,25 @@ fn print_report(checks: &[Check]) {
     println!("{table}");
 
     // Remedies go under the table rather than in a fourth column, which would
-    // wrap a command across lines and make it unusable to copy.
-    let remedies: Vec<&Check> = checks
-        .iter()
-        .filter(|c| c.health != Health::Ok && c.remedy.is_some())
-        .collect();
-    if !remedies.is_empty() {
+    // wrap a command across lines and make it unusable to copy. Identical
+    // remedies are grouped so two checks that share one fix print one command.
+    let mut grouped_remedies: Vec<(Vec<&str>, &str)> = Vec::new();
+    for check in checks.iter().filter(|c| c.health != Health::Ok) {
+        if let Some(remedy) = check.remedy.as_deref() {
+            if let Some((names, _)) = grouped_remedies.iter_mut().find(|(_, r)| *r == remedy) {
+                names.push(check.name);
+            } else {
+                grouped_remedies.push((vec![check.name], remedy));
+            }
+        }
+    }
+    if !grouped_remedies.is_empty() {
         println!("\n{}", "What to do:".bold());
-        for check in remedies {
+        for (names, remedy) in grouped_remedies {
             println!(
                 "  {} {}",
-                format!("{}:", check.name).dimmed(),
-                check.remedy.as_deref().unwrap_or("").cyan()
+                format!("{}:", names.join(", ")).dimmed(),
+                remedy.cyan()
             );
         }
     }

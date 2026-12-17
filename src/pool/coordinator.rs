@@ -22,8 +22,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
+const MAX_FAILED_CODE_ATTEMPTS: u32 = 5;
+
 pub struct SharedCoordinator {
     pub state: Mutex<CoordinatorState>,
+    /// Tracks consecutive failed short-code pairing attempts for the active
+    /// pairing secret so a 40-bit LAN code cannot be brute-forced.
+    code_failures: Mutex<(Option<String>, u32)>,
     /// When true, mutations are flushed to `~/.knaix/pool/coordinator.json`.
     pub persist: bool,
 }
@@ -32,6 +37,7 @@ impl SharedCoordinator {
     pub fn new(state: CoordinatorState, persist: bool) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(state),
+            code_failures: Mutex::new((None, 0)),
             persist,
         })
     }
@@ -83,6 +89,10 @@ pub struct EnrollResponse {
     pub token: String,
     pub pool_id: String,
     pub coord_build: String,
+    #[serde(default)]
+    pub key_id: String,
+    #[serde(default)]
+    pub public_pem: String,
 }
 
 #[derive(Deserialize)]
@@ -180,7 +190,46 @@ async fn enroll(
         }
     };
 
-    if !hmac_verify(&pairing.secret, &body, &sig) {
+    let pairing_mode = headers
+        .get("x-knaix-pairing-mode")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("token");
+
+    if pairing_mode == "code" {
+        let Some(code) = pairing.code.as_deref() else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "Short pairing codes are not active on this coordinator; run 'knaix pool pair' or use the full pairing token"
+                })),
+            );
+        };
+        if !hmac_verify(code, &body, &sig) {
+            let mut tracker = shared
+                .code_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tracker.0.as_deref() != Some(pairing.secret.as_str()) {
+                *tracker = (Some(pairing.secret.clone()), 0);
+            }
+            tracker.1 += 1;
+            if tracker.1 >= MAX_FAILED_CODE_ATTEMPTS {
+                st.pairing = None;
+                shared.persist_locked(&mut st);
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "Too many failed pairing code attempts; pairing window closed. Run 'knaix pool pair' on the coordinator"
+                    })),
+                );
+            }
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Invalid pairing code" })),
+            );
+        }
+    } else if !hmac_verify(&pairing.secret, &body, &sig) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Invalid pairing signature" })),
@@ -224,6 +273,8 @@ async fn enroll(
     st.plan_version += 1;
     let pool_id = st.pool_id.clone();
     let coord_build = st.coord_build.clone();
+    let key_id = st.key_id.clone();
+    let public_pem = st.public_pem.clone();
     shared.persist_locked(&mut st);
 
     (
@@ -233,6 +284,8 @@ async fn enroll(
             token,
             pool_id,
             coord_build,
+            key_id,
+            public_pem,
         })),
     )
 }
@@ -389,6 +442,7 @@ mod tests {
         let secret = "a".repeat(64);
         let (base, shared) = spawn_test_coord(Some(PairingWindow {
             secret: secret.clone(),
+            code: Some("ABCD-2345".into()),
             exp: now_unix() as i64 + 600,
         }))
         .await;
@@ -628,6 +682,7 @@ mod tests {
             plan_version: 1,
             pairing: Some(crate::pool::state::PairingWindow {
                 secret: "a".repeat(64),
+                code: Some("WXYZ-6789".into()),
                 exp: now_unix() as i64 + 600,
             }),
             devices: vec![],

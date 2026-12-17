@@ -185,6 +185,44 @@ pub fn random_token(prefix: &str) -> Result<String> {
     Ok(format!("{prefix}{}", hex_encode(&bytes)))
 }
 
+/// Unambiguous 32-character alphabet (digits 2-9 and letters A-Z excluding I and O).
+const PAIRING_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/// Generate an 8-character human-typable LAN pairing code formatted as `XXXX-XXXX` (40 bits of entropy).
+pub fn random_pairing_code() -> Result<String> {
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes).map_err(|_| anyhow!("OS entropy source unavailable"))?;
+    let mut out = String::with_capacity(9);
+    for (i, b) in bytes.iter().enumerate() {
+        if i == 4 {
+            out.push('-');
+        }
+        out.push(PAIRING_CODE_ALPHABET[(b & 0x1f) as usize] as char);
+    }
+    Ok(out)
+}
+
+/// Normalize and validate a user-entered LAN pairing code (`XXXX-XXXX` or `XXXXXXXX`).
+pub fn normalize_pairing_code(raw: &str) -> Result<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' ' | '\t'))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.len() != 8
+        || !cleaned
+            .bytes()
+            .all(|b| PAIRING_CODE_ALPHABET.contains(&b))
+    {
+        return Err(anyhow!(
+            "Pairing code must be 8 characters formatted like XXXX-XXXX (letters and digits 2-9, excluding 0, 1, I, O)"
+        ));
+    }
+    Ok(format!("{}-{}", &cleaned[..4], &cleaned[4..]))
+}
+
+
 /// SHA-256 hex digest of bytes (used for storing device tokens hashed at rest).
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex_encode(&Sha256::digest(bytes))
