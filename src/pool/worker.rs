@@ -147,7 +147,8 @@ async fn run_worker_with(
         .with_context(|| format!("Could not bind KVRPC/1 gateway on {gw_addr}"))?;
     let actual_addr = listener.local_addr()?;
 
-    let offer = hardware::detect(None, worker.max_memory_bytes)?;
+    let forced_backend = hardware::Backend::parse(&worker.backend).ok();
+    let offer = hardware::detect(forced_backend, worker.max_memory_bytes)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()?;

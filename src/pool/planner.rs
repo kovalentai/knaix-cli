@@ -234,6 +234,15 @@ pub fn plan_pool(
         })
         .collect();
 
+    for d in &selected {
+        if d.backend == "cpu" {
+            warnings.push(format!(
+                "Device '{}' is enrolled on CPU RAM; token speed will be slower than GPU/Metal VRAM.",
+                d.name
+            ));
+        }
+    }
+
     let tensor_split = selected
         .iter()
         .map(|d| format!("{:.3}", d.split_share))
@@ -307,6 +316,20 @@ const MODEL_CATALOG: &[CatalogEntry] = &[
         label: "DeepSeek-R1-Distill 32B",
         quantization: "Q4_K_M",
         weights_gib: 19.9,
+        context_tokens: 8192,
+    },
+    CatalogEntry {
+        id: "qwen3-30b-a3b-q4",
+        label: "Qwen 3 30B-A3B (MoE)",
+        quantization: "Q4_K_M",
+        weights_gib: 17.5,
+        context_tokens: 8192,
+    },
+    CatalogEntry {
+        id: "qwen-2.5-32b-iq4xs",
+        label: "Qwen 2.5 32B Instruct",
+        quantization: "IQ4_XS",
+        weights_gib: 17.1,
         context_tokens: 8192,
     },
     CatalogEntry {
@@ -488,5 +511,30 @@ mod tests {
         assert!(empty.recommendations.iter().all(|r| !r.fits));
         assert_eq!(parse_build_number(""), None);
         assert_eq!(parse_build_number("11669-620d222"), Some(11669));
+
+        // 15 GiB Metal + 6 GiB CUDA (21 GiB combined) fits Qwen 3 30B-A3B MoE
+        // and Qwen 2.5 32B IQ4_XS across both devices, and CPU workers emit a
+        // speed warning in plan_pool.
+        let mut cpu_win = dev("win-cpu", 16, Some(0.8));
+        cpu_win.backend = "cpu".into();
+        let cpu_plan = plan_pool(&[cpu_win], &spec(9), BUILD, NOW);
+        assert!(cpu_plan.feasible);
+        assert!(cpu_plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("enrolled on CPU RAM")));
+
+        let hybrid_pool = vec![
+            dev("mac-metal", 15, Some(0.5)),
+            dev("win-cuda", 6, Some(0.8)),
+        ];
+        let hybrid_advice = recommend_models(&hybrid_pool, BUILD, NOW);
+        let moe = hybrid_advice
+            .recommendations
+            .iter()
+            .find(|r| r.id == "qwen3-30b-a3b-q4")
+            .unwrap();
+        assert!(moe.fits);
+        assert_eq!(moe.devices_needed, 2);
     }
 }
