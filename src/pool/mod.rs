@@ -28,7 +28,7 @@ use crate::pool::net::{
     detect_lan_ip, detect_lan_ip_for_peer, is_allowed_lan_ip, parse_lan_endpoint,
 };
 use crate::pool::planner::{
-    is_online, plan_pool, recommend_models, ModelSpec, GIB, WIFI_WARN_RTT_MS,
+    is_online, lookup_catalog_model, plan_pool, recommend_models, ModelSpec, GIB, WIFI_WARN_RTT_MS,
 };
 use crate::pool::state::{
     load_coordinator, load_coordinator_key, load_coordinator_pid, load_worker, now_unix,
@@ -156,13 +156,13 @@ pub enum PoolAction {
         #[clap(short = 'm', long, default_value = "llama-3.3-70b-q4")]
         model: String,
 
-        /// Model weight size in GiB (e.g. 42.5)
-        #[clap(long, default_value_t = 42.5)]
-        weights_gib: f64,
+        /// Model weight size in GiB (auto-resolved for catalog IDs when omitted)
+        #[clap(long)]
+        weights_gib: Option<f64>,
 
-        /// Context window in tokens
-        #[clap(long = "ctx-size", alias = "context-length", default_value_t = 8192)]
-        ctx_size: u64,
+        /// Context window in tokens (defaults to catalog value or 8192)
+        #[clap(long = "ctx-size", alias = "context-length")]
+        ctx_size: Option<u64>,
 
         /// Open live loopback KVRPC/1 forwarders for each chosen worker (Ctrl+C to stop)
         #[clap(long)]
@@ -1255,28 +1255,52 @@ pub async fn cmd_ping(as_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Resolve model weight size and context tokens from explicit CLI flags or `MODEL_CATALOG`.
+pub fn resolve_plan_spec(
+    model: &str,
+    weights_gib: Option<f64>,
+    context: Option<u64>,
+) -> Result<ModelSpec> {
+    let catalog = lookup_catalog_model(model);
+    let resolved_weights = match weights_gib {
+        Some(w) => w,
+        None => match catalog {
+            Some((w, _)) => w,
+            None => {
+                return Err(anyhow!(
+                    "Unknown model '{}'. Pass --weights-gib <GiB> or choose a catalog ID from 'knaix pool models'.",
+                    model
+                ))
+                .coded(Code::Usage);
+            }
+        },
+    };
+    if !resolved_weights.is_finite() || resolved_weights <= 0.0 {
+        return Err(anyhow!("--weights-gib must be a positive number")).coded(Code::Usage);
+    }
+    let resolved_ctx = context.unwrap_or_else(|| catalog.map(|(_, c)| c).unwrap_or(8192));
+    Ok(ModelSpec {
+        id: model.to_string(),
+        weights_bytes: (resolved_weights * GIB as f64) as u64,
+        context_tokens: resolved_ctx,
+        kv_bytes_per_token: None,
+        rtt_ceiling_ms: None,
+    })
+}
+
 pub async fn cmd_plan(
     model: &str,
-    weights_gib: f64,
-    context: u64,
+    weights_gib: Option<f64>,
+    context: Option<u64>,
     bridge: bool,
     as_json: bool,
 ) -> Result<()> {
-    if !weights_gib.is_finite() || weights_gib <= 0.0 {
-        return Err(anyhow!("--weights-gib must be a positive number"));
-    }
+    let spec = resolve_plan_spec(model, weights_gib, context)?;
     let state = load_coordinator()?.ok_or_else(|| {
         anyhow!(
             "No local pool coordinator initialized on this machine. Run 'knaix pool init' first."
         )
     })?;
-    let spec = ModelSpec {
-        id: model.to_string(),
-        weights_bytes: (weights_gib * GIB as f64) as u64,
-        context_tokens: context,
-        kv_bytes_per_token: None,
-        rtt_ceiling_ms: None,
-    };
     let plan = plan_pool(&state.devices, &spec, &state.coord_build, now_unix());
 
     if !bridge {
@@ -1327,40 +1351,57 @@ pub async fn cmd_plan(
         ))
         .coded(Code::Precondition);
     }
-    let (rpc_arg, handles) = open_plan_forwarders(&state, &plan).await?;
+    let self_id = load_worker().ok().flatten().map(|w| w.device_id);
+    let (rpc_arg, tensor_split, handles) =
+        open_plan_forwarders(&state, &plan, self_id.as_deref()).await?;
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "rpc": rpc_arg,
-                "tensor_split": plan.tensor_split,
+                "tensor_split": tensor_split,
                 "devices": plan.selected.len(),
             }))?
         );
+    } else if rpc_arg.is_empty() {
+        println!("Model fits on this coordinator alone (no remote KVRPC/1 forwarders needed):");
+        println!("  llama-server -m <model.gguf> -ngl 999");
     } else {
         println!("KVRPC/1 loopback forwarders active (Ctrl+C to stop):");
         println!(
             "  llama-server -m <model.gguf> --rpc {} --tensor-split {} -ngl 999",
-            rpc_arg, plan.tensor_split
+            rpc_arg, tensor_split
         );
     }
-    shutdown_signal().await;
-    for h in handles {
-        h.abort();
+    if !handles.is_empty() {
+        shutdown_signal().await;
+        for h in handles {
+            h.abort();
+        }
     }
     Ok(())
 }
 
-/// Open authenticated `KVRPC/1` loopback forwarders for every worker in `plan`.
+/// Open authenticated `KVRPC/1` loopback forwarders for every remote worker in
+/// `plan`, skipping the coordinator's local `--self` GPU so `llama-server` uses
+/// it natively without a loopback TCP hop. Returns `(rpc_arg, tensor_split, handles)`
+/// with `tensor_split` ordered `[local (if selected), ...remote]` to match `llama.cpp`.
 pub async fn open_plan_forwarders(
     state: &CoordinatorState,
     plan: &crate::pool::planner::PoolPlan,
-) -> Result<(String, Vec<tokio::task::JoinHandle<()>>)> {
+    self_device_id: Option<&str>,
+) -> Result<(String, String, Vec<tokio::task::JoinHandle<()>>)> {
     let key = Arc::new(CoordinatorKey::from_pkcs8(&load_coordinator_key()?)?);
     let coord_ip = parse_lan_endpoint(&state.listen_addr)?.ip().to_string();
     let mut rpc_addrs = Vec::new();
     let mut handles = Vec::new();
+    let mut local_shares = Vec::new();
+    let mut remote_shares = Vec::new();
     for d in &plan.selected {
+        if self_device_id == Some(d.device_id.as_str()) {
+            local_shares.push(format!("{:.3}", d.split_share));
+            continue;
+        }
         let worker_addr = parse_lan_endpoint(&d.endpoint)?;
         let (local, handle) = spawn_forwarder(ForwardTarget {
             worker_addr,
@@ -1373,9 +1414,11 @@ pub async fn open_plan_forwarders(
         })
         .await?;
         rpc_addrs.push(local.to_string());
+        remote_shares.push(format!("{:.3}", d.split_share));
         handles.push(handle);
     }
-    Ok((rpc_addrs.join(","), handles))
+    local_shares.extend(remote_shares);
+    Ok((rpc_addrs.join(","), local_shares.join(","), handles))
 }
 
 pub fn cmd_promote(ctx: &KnaixContext, as_json: bool) -> Result<()> {
@@ -1663,10 +1706,20 @@ mod tests {
         let after_ping = load_coordinator().unwrap().unwrap();
         assert!(after_ping.devices[0].rtt_ms.is_some());
 
-        // Plan feasible + open_plan_forwarders + infeasible paths + validation.
-        assert!(cmd_plan("bad", 0.0, 4096, false, false).await.is_err());
-        cmd_plan("small-7b", 4.0, 4096, false, false).await.unwrap();
-        cmd_plan("small-7b", 4.0, 4096, false, true).await.unwrap();
+        // Plan feasible + catalog lookup + open_plan_forwarders + infeasible paths + validation.
+        assert!(cmd_plan("bad", Some(0.0), Some(4096), false, false)
+            .await
+            .is_err());
+        assert!(resolve_plan_spec("unknown-custom-model", None, None).is_err());
+        let qwen_spec = resolve_plan_spec("qwen3-30b-a3b-q4", None, None).unwrap();
+        assert_eq!(qwen_spec.weights_bytes, (17.5 * GIB as f64) as u64);
+        assert_eq!(qwen_spec.context_tokens, 8192);
+        cmd_plan("small-7b", Some(4.0), Some(4096), false, false)
+            .await
+            .unwrap();
+        cmd_plan("small-7b", Some(4.0), Some(4096), false, true)
+            .await
+            .unwrap();
         let feasible = plan_pool(
             &after_ping.devices,
             &ModelSpec {
@@ -1679,16 +1732,30 @@ mod tests {
             &after_ping.coord_build,
             now_unix(),
         );
-        let (rpc_arg, fwd_handles) = open_plan_forwarders(&after_ping, &feasible).await.unwrap();
+        // Remote worker gets a loopback KVRPC/1 forwarder.
+        let (rpc_arg, split_arg, fwd_handles) = open_plan_forwarders(&after_ping, &feasible, None)
+            .await
+            .unwrap();
         assert!(rpc_arg.starts_with("127.0.0.1:"));
+        assert_eq!(split_arg, "1.000");
+        assert_eq!(fwd_handles.len(), 1);
         for h in fwd_handles {
             h.abort();
         }
+        // When the selected device is the coordinator's own --self GPU, skip loopback forwarding.
+        let self_id = feasible.selected[0].device_id.as_str();
+        let (self_rpc, self_split, self_handles) =
+            open_plan_forwarders(&after_ping, &feasible, Some(self_id))
+                .await
+                .unwrap();
+        assert!(self_rpc.is_empty());
+        assert_eq!(self_split, "1.000");
+        assert!(self_handles.is_empty());
         gw_task.abort();
-        cmd_plan("huge-405b", 250.0, 8192, false, false)
+        cmd_plan("huge-405b", Some(250.0), Some(8192), false, false)
             .await
             .unwrap();
-        assert!(cmd_plan("huge-405b", 250.0, 8192, true, false)
+        assert!(cmd_plan("huge-405b", Some(250.0), Some(8192), true, false)
             .await
             .is_err());
 
