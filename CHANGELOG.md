@@ -2,6 +2,19 @@
 
 All notable changes to the Knaix CLI will be documented in this file.
 
+## [0.12.1] - 2026-12-17
+
+This patch release makes multi-machine LAN compute pooling work end-to-end across macOS and Windows with zero manual port or weight-size flags. All existing flags and state files remain backward compatible.
+
+### Added
+
+- **30B MoE and IQ4_XS model catalog entries and backend override (`knaix pool`).** Added `qwen3-30b-a3b-q4` (`17.5 GiB` Q4_K_M MoE) and `llama-3.3-70b-iq4xs` (`37.0 GiB` IQ4_XS) to the pool model catalog, plus `--backend <metal|cuda|rocm|cpu>` on `knaix pool join` so multi-GPU or hybrid hosts can pin the backend they advertise.
+
+### Fixed
+
+- **End-to-end LAN pooling bridge and automatic worker RPC startup (`knaix pool`).** `knaix pool plan -m <catalog-id>` now resolves catalog model weights and context automatically instead of falling back to `42.5 GiB`; `knaix pool plan --bridge` skips opening a loopback `KVRPC/1` forwarder for the coordinator's own `--self` GPU and orders `--tensor-split` as `[local, ...remote]` to match `llama-server`; and `knaix pool worker` automatically spawns a loopback-bound `ggml-rpc-server` on an ephemeral `127.0.0.1` port when installed and cleans it up on exit.
+- **Worker interface routing and re-enrollment deduplication (`knaix pool`).** Worker bindings now select the local interface that routes to the coordinator's LAN subnet instead of picking an unrelated adapter, and re-enrolling an existing machine replaces its prior endpoint entry cleanly.
+
 ## [0.12.0] - 2026-12-16
 
 This release brings operator-grade workflows and pre-1.0 reliability to the CLI: non-interactive EC2/EKS node enrollment (`knaix node`), full-node document export (`knaix export --all`), local backup and restore (`knaix local backup` / `restore` / `health`), API key management (`knaix keys`), OS service and Kubernetes manifest generation (`knaix service`), short human-typable LAN pairing codes (`knaix pool join <lan-ip> --code XXXX-XXXX`), and coordinator self-join (`knaix pool join --self`). All existing flags and state files remain backward compatible.
