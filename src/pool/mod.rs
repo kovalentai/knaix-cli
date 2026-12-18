@@ -1770,6 +1770,11 @@ mod tests {
         cmd_plan("huge-405b", Some(250.0), Some(8192), None, false, false)
             .await
             .unwrap();
+        cmd_plan("huge-405b", Some(250.0), Some(8192), None, false, true)
+            .await
+            .unwrap();
+        assert!(resolve_plan_spec("bad", Some(f64::NAN), None, None).is_err());
+        assert!(resolve_plan_spec("qwen3-30b-a3b-q4", None, None, Some(f64::NAN)).is_err());
         assert!(
             cmd_plan("huge-405b", Some(250.0), Some(8192), None, true, false)
                 .await
