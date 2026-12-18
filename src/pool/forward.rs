@@ -68,7 +68,12 @@ pub async fn spawn_forwarder(target: ForwardTarget) -> Result<(SocketAddr, JoinH
         while let Ok((client, _)) = listener.accept().await {
             let t = target.clone();
             tokio::spawn(async move {
-                let _ = bridge_one(client, t).await;
+                if let Err(err) = bridge_one(client, t.clone()).await {
+                    eprintln!(
+                        "warning: KVRPC/1 forwarder to {} failed: {err}",
+                        t.worker_addr
+                    );
+                }
             });
         }
     });
@@ -87,7 +92,9 @@ async fn bridge_one(mut client: TcpStream, target: ForwardTarget) -> Result<()> 
         ttl_secs: DEFAULT_TICKET_TTL_SECS,
     })?;
 
+    let _ = client.set_nodelay(true);
     let mut upstream = TcpStream::connect(target.worker_addr).await?;
+    let _ = upstream.set_nodelay(true);
     let preamble = format!("{PROTOCOL} {ticket}\n");
     upstream.write_all(preamble.as_bytes()).await?;
     upstream.flush().await?;
@@ -100,7 +107,13 @@ async fn bridge_one(mut client: TcpStream, target: ForwardTarget) -> Result<()> 
     }
 
     let mut upstream = reader.into_inner();
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(
+        &mut client,
+        &mut upstream,
+        256 * 1024,
+        256 * 1024,
+    )
+    .await;
     Ok(())
 }
 

@@ -4,7 +4,7 @@
 //!   - Online devices only (heartbeat within 45s)
 //!   - Valid private LAN / Tailscale / loopback gateway endpoint
 //!   - Exact llama.cpp build match and at or above the safe build floor
-//!   - Measured RTT at or below ceiling (10 ms default), warning on Wi-Fi jitter
+//!   - Measured RTT at or below ceiling (25 ms default), warning on Wi-Fi jitter
 //!   - Fewest devices covering weights + KV cache + per-device overhead
 //!     (largest usable memory first, lower RTT breaking ties)
 //!   - Fail-closed infeasibility with per-device diagnostics
@@ -18,7 +18,7 @@ pub const MIB: u64 = 1 << 20;
 pub const KIB: u64 = 1 << 10;
 
 pub const OFFLINE_AFTER_SECS: u64 = 45;
-pub const DEFAULT_RTT_CEILING_MS: f64 = 10.0;
+pub const DEFAULT_RTT_CEILING_MS: f64 = 25.0;
 pub const WIFI_WARN_RTT_MS: f64 = 5.0;
 pub const PER_DEVICE_OVERHEAD_BYTES: u64 = 512 * MIB;
 pub const DEFAULT_KV_BYTES_PER_TOKEN: u64 = 256 * KIB;
@@ -473,7 +473,7 @@ mod tests {
         let mut wrong_build = dev("mismatch", 32, Some(0.5));
         wrong_build.llama_build = "11670-other".into();
 
-        let slow = dev("slow", 32, Some(18.0));
+        let slow = dev("slow", 32, Some(30.0));
 
         let mut tiny = dev("tiny", 0, Some(0.5));
         tiny.usable_memory_bytes = 256 * MIB;
