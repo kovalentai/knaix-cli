@@ -164,6 +164,10 @@ pub enum PoolAction {
         #[clap(long = "ctx-size", alias = "context-length")]
         ctx_size: Option<u64>,
 
+        /// Maximum allowed worker RTT in milliseconds (defaults to 25.0 ms)
+        #[clap(long = "max-rtt-ms")]
+        max_rtt_ms: Option<f64>,
+
         /// Open live loopback KVRPC/1 forwarders for each chosen worker (Ctrl+C to stop)
         #[clap(long)]
         bridge: bool,
@@ -232,8 +236,9 @@ pub async fn dispatch(ctx: &KnaixContext, action: PoolAction) -> Result<()> {
             model,
             weights_gib,
             ctx_size,
+            max_rtt_ms,
             bridge,
-        } => cmd_plan(&model, weights_gib, ctx_size, bridge, as_json).await,
+        } => cmd_plan(&model, weights_gib, ctx_size, max_rtt_ms, bridge, as_json).await,
         PoolAction::Promote => cmd_promote(ctx, as_json),
         PoolAction::Leave { coordinator } => cmd_leave(coordinator, as_json).await,
     }
@@ -1260,6 +1265,7 @@ pub fn resolve_plan_spec(
     model: &str,
     weights_gib: Option<f64>,
     context: Option<u64>,
+    max_rtt_ms: Option<f64>,
 ) -> Result<ModelSpec> {
     let catalog = lookup_catalog_model(model);
     let resolved_weights = match weights_gib {
@@ -1278,13 +1284,18 @@ pub fn resolve_plan_spec(
     if !resolved_weights.is_finite() || resolved_weights <= 0.0 {
         return Err(anyhow!("--weights-gib must be a positive number")).coded(Code::Usage);
     }
+    if let Some(rtt) = max_rtt_ms {
+        if !rtt.is_finite() || rtt <= 0.0 {
+            return Err(anyhow!("--max-rtt-ms must be a positive number")).coded(Code::Usage);
+        }
+    }
     let resolved_ctx = context.unwrap_or_else(|| catalog.map(|(_, c)| c).unwrap_or(8192));
     Ok(ModelSpec {
         id: model.to_string(),
         weights_bytes: (resolved_weights * GIB as f64) as u64,
         context_tokens: resolved_ctx,
         kv_bytes_per_token: None,
-        rtt_ceiling_ms: None,
+        rtt_ceiling_ms: max_rtt_ms,
     })
 }
 
@@ -1292,10 +1303,11 @@ pub async fn cmd_plan(
     model: &str,
     weights_gib: Option<f64>,
     context: Option<u64>,
+    max_rtt_ms: Option<f64>,
     bridge: bool,
     as_json: bool,
 ) -> Result<()> {
-    let spec = resolve_plan_spec(model, weights_gib, context)?;
+    let spec = resolve_plan_spec(model, weights_gib, context, max_rtt_ms)?;
     let state = load_coordinator()?.ok_or_else(|| {
         anyhow!(
             "No local pool coordinator initialized on this machine. Run 'knaix pool init' first."
@@ -1385,7 +1397,8 @@ pub async fn cmd_plan(
 /// Open authenticated `KVRPC/1` loopback forwarders for every remote worker in
 /// `plan`, skipping the coordinator's local `--self` GPU so `llama-server` uses
 /// it natively without a loopback TCP hop. Returns `(rpc_arg, tensor_split, handles)`
-/// with `tensor_split` ordered `[local (if selected), ...remote]` to match `llama.cpp`.
+/// with `tensor_split` ordered `[...remote, local (if selected)]` to match
+/// `llama.cpp`, which indexes `--rpc` devices (`RPC0..`) before local GPUs (`MTL0`).
 pub async fn open_plan_forwarders(
     state: &CoordinatorState,
     plan: &crate::pool::planner::PoolPlan,
@@ -1417,8 +1430,8 @@ pub async fn open_plan_forwarders(
         remote_shares.push(format!("{:.3}", d.split_share));
         handles.push(handle);
     }
-    local_shares.extend(remote_shares);
-    Ok((rpc_addrs.join(","), local_shares.join(","), handles))
+    remote_shares.extend(local_shares);
+    Ok((rpc_addrs.join(","), remote_shares.join(","), handles))
 }
 
 pub fn cmd_promote(ctx: &KnaixContext, as_json: bool) -> Result<()> {
@@ -1707,17 +1720,19 @@ mod tests {
         assert!(after_ping.devices[0].rtt_ms.is_some());
 
         // Plan feasible + catalog lookup + open_plan_forwarders + infeasible paths + validation.
-        assert!(cmd_plan("bad", Some(0.0), Some(4096), false, false)
+        assert!(cmd_plan("bad", Some(0.0), Some(4096), None, false, false)
             .await
             .is_err());
-        assert!(resolve_plan_spec("unknown-custom-model", None, None).is_err());
-        let qwen_spec = resolve_plan_spec("qwen3-30b-a3b-q4", None, None).unwrap();
+        assert!(resolve_plan_spec("unknown-custom-model", None, None, None).is_err());
+        assert!(resolve_plan_spec("qwen3-30b-a3b-q4", None, None, Some(0.0)).is_err());
+        let qwen_spec = resolve_plan_spec("qwen3-30b-a3b-q4", None, None, Some(30.0)).unwrap();
         assert_eq!(qwen_spec.weights_bytes, (17.5 * GIB as f64) as u64);
         assert_eq!(qwen_spec.context_tokens, 8192);
-        cmd_plan("small-7b", Some(4.0), Some(4096), false, false)
+        assert_eq!(qwen_spec.rtt_ceiling_ms, Some(30.0));
+        cmd_plan("small-7b", Some(4.0), Some(4096), None, false, false)
             .await
             .unwrap();
-        cmd_plan("small-7b", Some(4.0), Some(4096), false, true)
+        cmd_plan("small-7b", Some(4.0), Some(4096), None, false, true)
             .await
             .unwrap();
         let feasible = plan_pool(
@@ -1752,12 +1767,14 @@ mod tests {
         assert_eq!(self_split, "1.000");
         assert!(self_handles.is_empty());
         gw_task.abort();
-        cmd_plan("huge-405b", Some(250.0), Some(8192), false, false)
+        cmd_plan("huge-405b", Some(250.0), Some(8192), None, false, false)
             .await
             .unwrap();
-        assert!(cmd_plan("huge-405b", Some(250.0), Some(8192), true, false)
-            .await
-            .is_err());
+        assert!(
+            cmd_plan("huge-405b", Some(250.0), Some(8192), None, true, false)
+                .await
+                .is_err()
+        );
 
         // Exercise daemon stop + serve_existing_until cleanly in-process.
         cmd_stop(false).unwrap();
