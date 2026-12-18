@@ -2,6 +2,19 @@
 
 All notable changes to the Knaix CLI will be documented in this file.
 
+## [0.12.2] - 2026-12-18
+
+This patch release fixes `--tensor-split` ordering for `llama.cpp`, widens the default LAN RTT ceiling for home and office Wi-Fi pools, and upgrades `KVRPC/1` forwarder buffers for faster tensor uploads. All existing flags and state files remain backward compatible.
+
+### Added
+
+- **Configurable RTT ceiling (`knaix pool plan --max-rtt-ms`).** Added `--max-rtt-ms <ms>` so operators can override the RTT gate explicitly when pooling over Wi-Fi or higher-latency links, and raised the default ceiling from `10.0 ms` to `25.0 ms` while keeping the `5.0 ms` Wi-Fi latency warning.
+
+### Fixed
+
+- **`llama.cpp` `--tensor-split` ordering (`knaix pool plan --bridge`).** `open_plan_forwarders` now orders `--tensor-split` as `[...remote, local]` to match `llama.cpp`, which indexes `--rpc` devices (`RPC0..`) before local GPUs (`MTL0`). Verified live across an Apple M5 Pro MacBook Pro (Metal) and an 8 GB NVIDIA Windows PC (CUDA) running `Qwen3-30B-A3B-Q4_K_M` (`49/49` layers on GPU, `35.1 tok/s` median decode over home Wi-Fi).
+- **`KVRPC/1` forwarder buffers and error reporting.** Upgraded loopback forwarder relays to 256 KiB buffers with `TCP_NODELAY`, and log refused worker tunnels to stderr instead of silently dropping errors.
+
 ## [0.12.1] - 2026-12-17
 
 This patch release makes multi-machine LAN compute pooling work end-to-end across macOS and Windows with zero manual port or weight-size flags. All existing flags and state files remain backward compatible.
