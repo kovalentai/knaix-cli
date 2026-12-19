@@ -154,6 +154,7 @@ mod tests {
             node_tag: None,
             tailscale: None,
             log: None,
+            on_log: None,
             now: crate::device::gateway::system_now,
         });
         let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

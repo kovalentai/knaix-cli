@@ -31,10 +31,10 @@ use crate::pool::planner::{
     is_online, lookup_catalog_model, plan_pool, recommend_models, ModelSpec, GIB, WIFI_WARN_RTT_MS,
 };
 use crate::pool::state::{
-    load_coordinator, load_coordinator_key, load_coordinator_pid, load_worker, now_unix,
-    remove_coordinator, remove_coordinator_pid, remove_worker, save_coordinator,
-    save_coordinator_key, save_coordinator_pid, save_worker, CoordinatorState, PairingWindow,
-    WorkerState,
+    load_coordinator, load_coordinator_key, load_coordinator_pid, load_worker, load_worker_pid,
+    now_unix, remove_coordinator, remove_coordinator_pid, remove_worker, remove_worker_pid,
+    save_coordinator, save_coordinator_key, save_coordinator_pid, save_worker, save_worker_pid,
+    worker_log_path, CoordinatorState, PairingWindow, WorkerState,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::Subcommand;
@@ -82,8 +82,12 @@ pub enum PoolAction {
         daemon_worker: bool,
     },
 
-    /// Stop a background pool coordinator started with 'knaix pool init --daemon'
-    Stop,
+    /// Stop a background pool coordinator (or worker with --worker)
+    Stop {
+        /// Stop the background LAN worker started with 'knaix pool worker --daemon'
+        #[clap(long)]
+        worker: bool,
+    },
 
     /// Mint a fresh pairing token for joining LAN machines, or revoke the active one
     Pair {
@@ -126,7 +130,7 @@ pub enum PoolAction {
         backend: Option<String>,
     },
 
-    /// Run the LAN worker KVRPC/1 gateway and 15s heartbeat loop in the foreground
+    /// Run the LAN worker KVRPC/1 gateway and 15s heartbeat loop
     Worker {
         /// Private LAN IP to bind the KVRPC/1 gateway on (auto-detected when omitted)
         #[clap(long)]
@@ -135,6 +139,14 @@ pub enum PoolAction {
         /// Optional loopback rpc-server port to forward verified KVRPC/1 tunnels to
         #[clap(long)]
         rpc_port: Option<u16>,
+
+        /// Run the worker in the background (stop with 'knaix pool stop --worker')
+        #[clap(long)]
+        daemon: bool,
+
+        /// Internal flag for the detached background worker process
+        #[clap(long, hide = true)]
+        daemon_worker: bool,
     },
 
     /// List machines enrolled in this local LAN pool
@@ -202,7 +214,13 @@ pub async fn dispatch(ctx: &KnaixContext, action: PoolAction) -> Result<()> {
                 cmd_init(&name, bind.as_deref(), port, ttl, serve, daemon, as_json).await
             }
         }
-        PoolAction::Stop => cmd_stop(as_json),
+        PoolAction::Stop { worker } => {
+            if worker {
+                cmd_stop_worker(as_json)
+            } else {
+                cmd_stop(as_json)
+            }
+        }
         PoolAction::Pair { ttl, revoke } => cmd_pair(ttl, revoke, as_json),
         PoolAction::Join {
             token,
@@ -225,8 +243,19 @@ pub async fn dispatch(ctx: &KnaixContext, action: PoolAction) -> Result<()> {
             )
             .await
         }
-        PoolAction::Worker { bind, rpc_port } => {
-            worker::run_worker(bind.as_deref(), rpc_port, as_json).await
+        PoolAction::Worker {
+            bind,
+            rpc_port,
+            daemon,
+            daemon_worker,
+        } => {
+            if daemon_worker {
+                worker::run_worker(bind.as_deref(), rpc_port, false).await
+            } else if daemon {
+                cmd_worker_daemon(bind.as_deref(), rpc_port, as_json).await
+            } else {
+                worker::run_worker(bind.as_deref(), rpc_port, as_json).await
+            }
         }
         PoolAction::Ls => cmd_ls(as_json),
         PoolAction::Status => cmd_status(as_json),
@@ -621,6 +650,129 @@ pub fn cmd_stop(as_json: bool) -> Result<()> {
             "{} No background pool coordinator is running.",
             "Info:".blue()
         );
+    }
+    Ok(())
+}
+
+async fn cmd_worker_daemon(bind: Option<&str>, rpc_port: Option<u16>, as_json: bool) -> Result<()> {
+    let _worker = load_worker()?
+        .ok_or_else(|| {
+            anyhow!(
+                "This machine is not enrolled in a local LAN pool. Run 'knaix pool join <token>' first."
+            )
+        })
+        .coded(Code::Precondition)?;
+
+    if let Some(old_pid) = load_worker_pid()? {
+        stop_pid(old_pid);
+    }
+
+    let (pid, log_path) = spawn_worker_daemon(bind, rpc_port).await?;
+    save_worker_pid(pid)?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "daemon_pid": pid,
+                "log_path": log_path.display().to_string(),
+                "stop_command": "knaix pool stop --worker",
+            }))?
+        );
+    } else {
+        println!(
+            "  Background:   running (pid {}); stop with {}",
+            pid,
+            "knaix pool stop --worker".cyan()
+        );
+        println!(
+            "  Logs:         {}",
+            format!("tail -f {}", log_path.display()).dimmed()
+        );
+    }
+    Ok(())
+}
+
+async fn spawn_worker_daemon(
+    bind: Option<&str>,
+    rpc_port: Option<u16>,
+) -> Result<(u32, std::path::PathBuf)> {
+    let exe = std::env::current_exe().context("Could not locate knaix binary")?;
+    let log_path = worker_log_path()?;
+    let mut log_opts = std::fs::OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_opts.mode(0o600);
+    }
+    let log_file = log_opts
+        .open(&log_path)
+        .context("Could not open worker log file")?;
+    let stderr_file = log_file.try_clone()?;
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["pool", "worker", "--daemon-worker"]);
+    if let Some(ip) = bind {
+        cmd.args(["--bind", ip]);
+    }
+    if let Some(port) = rpc_port {
+        cmd.args(["--rpc-port", &port.to_string()]);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(stderr_file));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .context("Failed to launch background pool worker")?;
+    let pid = child.id();
+
+    for _ in 0..4 {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(anyhow!(
+                "Background pool worker exited immediately ({status}); check {}",
+                log_path.display()
+            ))
+            .coded(Code::Precondition);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    Ok((pid, log_path))
+}
+
+pub fn cmd_stop_worker(as_json: bool) -> Result<()> {
+    let _worker = load_worker()?
+        .context(
+            "This machine is not enrolled in a local LAN pool. Run 'knaix pool join <token>' first.",
+        )
+        .coded(Code::Precondition)?;
+    let stopped_pid = load_worker_pid()?;
+    let was_running = stopped_pid.is_some_and(stop_pid);
+    let _ = remove_worker_pid();
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "role": "worker",
+                "stopped": was_running,
+                "pid": stopped_pid,
+            }))?
+        );
+    } else if was_running {
+        println!(
+            "{} Stopped background pool worker (pid {}).",
+            "✓".green(),
+            stopped_pid.unwrap_or(0)
+        );
+    } else {
+        println!("{} No background pool worker is running.", "Info:".blue());
     }
     Ok(())
 }
@@ -1704,6 +1856,7 @@ mod tests {
             node_tag: None,
             tailscale: None,
             log: None,
+            on_log: None,
             now: crate::device::gateway::system_now,
         });
         let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1781,9 +1934,13 @@ mod tests {
                 .is_err()
         );
 
-        // Exercise daemon stop + serve_existing_until cleanly in-process.
+        // Exercise daemon stop + worker stop + serve_existing_until cleanly in-process.
         cmd_stop(false).unwrap();
         cmd_stop(true).unwrap();
+        assert!(save_worker_pid(999_999_999).is_ok());
+        cmd_stop_worker(false).unwrap();
+        assert_eq!(load_worker_pid().unwrap(), None);
+        cmd_stop_worker(true).unwrap();
         assert!(!stop_pid(999_999_999));
         let free_sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let free_addr = free_sock.local_addr().unwrap().to_string();

@@ -183,3 +183,135 @@ fn pool_init_daemon_starts_background_coordinator_and_stop_terminates_it() {
         stop_text.out
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pool_worker_daemon_starts_background_worker_and_stop_terminates_it() {
+    let home = scratch_home("pool-worker-daemon");
+    let coord_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let coord_port = coord_sock.local_addr().unwrap().port().to_string();
+    drop(coord_sock);
+    let gw_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_port = gw_sock.local_addr().unwrap().port().to_string();
+    drop(gw_sock);
+
+    // Stopping a worker before enrollment fails cleanly.
+    let stop_missing = knaix_signed_out(&home, "http://127.0.0.1:9", &["pool", "stop", "--worker"]);
+    assert_ne!(stop_missing.code, 0);
+
+    // Start background coordinator and enroll this machine with --self.
+    let init = knaix_signed_out(
+        &home,
+        "http://127.0.0.1:9",
+        &[
+            "-o",
+            "json",
+            "pool",
+            "init",
+            "--name",
+            "worker-bg",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &coord_port,
+            "--daemon",
+        ],
+    );
+    assert_eq!(init.code, 0, "stdout={}\nstderr={}", init.out, init.err);
+
+    let join = knaix_signed_out(
+        &home,
+        "http://127.0.0.1:9",
+        &[
+            "-o",
+            "json",
+            "pool",
+            "join",
+            "--self",
+            "--backend",
+            "cpu",
+            "--port",
+            &gw_port,
+        ],
+    );
+    assert_eq!(join.code, 0, "stdout={}\nstderr={}", join.out, join.err);
+
+    // Start background worker with JSON output, then stop it with JSON output.
+    let start_json = knaix_signed_out(
+        &home,
+        "http://127.0.0.1:9",
+        &[
+            "-o",
+            "json",
+            "pool",
+            "worker",
+            "--bind",
+            "127.0.0.1",
+            "--daemon",
+        ],
+    );
+    assert_eq!(
+        start_json.code, 0,
+        "stdout={}\nstderr={}",
+        start_json.out, start_json.err
+    );
+    let started: Value = serde_json::from_str(&start_json.out).unwrap();
+    assert!(started["daemon_pid"].as_u64().is_some(), "{started}");
+    assert_eq!(started["stop_command"], "knaix pool stop --worker");
+
+    let stop_json = knaix_signed_out(
+        &home,
+        "http://127.0.0.1:9",
+        &["-o", "json", "pool", "stop", "--worker"],
+    );
+    assert_eq!(
+        stop_json.code, 0,
+        "stdout={}\nstderr={}",
+        stop_json.out, stop_json.err
+    );
+    let stopped: Value = serde_json::from_str(&stop_json.out).unwrap();
+    assert_eq!(stopped["role"], "worker");
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+
+    // Second stop reports stopped=false cleanly.
+    let stop2 = knaix_signed_out(
+        &home,
+        "http://127.0.0.1:9",
+        &["-o", "json", "pool", "stop", "--worker"],
+    );
+    assert_eq!(stop2.code, 0, "{}", stop2.err);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stop2.out).unwrap()["stopped"],
+        false
+    );
+
+    // Restart with text output and stop with text output.
+    let start_text = knaix_signed_out(
+        &home,
+        "http://127.0.0.1:9",
+        &["pool", "worker", "--bind", "127.0.0.1", "--daemon"],
+    );
+    assert_eq!(start_text.code, 0, "{}", start_text.err);
+    assert!(start_text.out.contains("Background:"), "{}", start_text.out);
+    assert!(start_text.out.contains("Logs:"), "{}", start_text.out);
+
+    let stop_text = knaix_signed_out(&home, "http://127.0.0.1:9", &["pool", "stop", "--worker"]);
+    assert_eq!(stop_text.code, 0, "{}", stop_text.err);
+    assert!(
+        stop_text.out.contains("Stopped background pool worker"),
+        "{}",
+        stop_text.out
+    );
+
+    // Invalid public bind exits immediately and surfaces worker.log path.
+    let bad_bind = knaix_signed_out(
+        &home,
+        "http://127.0.0.1:9",
+        &["pool", "worker", "--bind", "8.8.8.8", "--daemon"],
+    );
+    assert_ne!(bad_bind.code, 0);
+
+    // Stop coordinator cleanly.
+    let stop_coord = knaix_signed_out(&home, "http://127.0.0.1:9", &["pool", "stop"]);
+    assert_eq!(stop_coord.code, 0, "{}", stop_coord.err);
+}

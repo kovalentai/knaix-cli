@@ -48,6 +48,9 @@ pub enum Upstream {
 /// rpc-server's address while it runs, None while it does not.
 pub type SharedUpstream = Arc<RwLock<Option<Upstream>>>;
 
+/// Optional callback invoked with each secret-free gateway event line.
+pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Who may connect, and how to tell.
 pub struct Config {
     pub key: PinnedKey,
@@ -58,6 +61,8 @@ pub struct Config {
     pub node_tag: Option<String>,
     pub tailscale: Option<PathBuf>,
     pub log: Option<PathBuf>,
+    /// Optional live event sink (no secrets, tickets, or tokens).
+    pub on_log: Option<LogSink>,
     /// The clock, injectable so the conformance vectors' fixed time can be used.
     pub now: fn() -> i64,
 }
@@ -91,6 +96,9 @@ impl Gateway {
     fn log(&self, line: &str) {
         if let Some(path) = &self.config.log {
             crate::device::state::append_log(path, line);
+        }
+        if let Some(sink) = &self.config.on_log {
+            sink(line);
         }
     }
 
@@ -408,6 +416,7 @@ mod tests {
             node_tag: None,
             tailscale: None,
             log: None,
+            on_log: None,
             now: fixed_now,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

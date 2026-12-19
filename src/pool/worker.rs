@@ -4,13 +4,15 @@
 //! on this machine's private LAN address using the coordinator public key pinned
 //! at `knaix pool join`, and sends periodic heartbeats to the coordinator.
 
-use crate::device::gateway::{self, Config as GatewayConfig, Gateway, SharedUpstream, Upstream};
+use crate::device::gateway::{
+    self, Config as GatewayConfig, Gateway, LogSink, SharedUpstream, Upstream,
+};
 use crate::device::hardware;
 use crate::device::llama;
 use crate::device::ticket::PinnedKey;
 use crate::exit::{Code, WithCode};
 use crate::pool::net::{detect_lan_ip, detect_lan_ip_for_peer, is_allowed_lan_ip};
-use crate::pool::state::{load_worker, WorkerState};
+use crate::pool::state::{load_worker, worker_log_path, WorkerState};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use serde_json::json;
@@ -93,11 +95,27 @@ pub fn resolve_worker_bind_for_peer(bind: Option<&str>, coordinator_addr: &str) 
     }
 }
 
+/// Format a secret-free live worker event line.
+pub fn format_worker_event(event: &str) -> String {
+    format!("[worker] {event}")
+}
+
 /// Build the `KVRPC/1` gateway configured for a LAN worker (pinned coordinator
 /// key, no Tailscale WhoIs requirement, optional loopback `rpc-server` port).
+#[cfg(test)]
 pub fn build_lan_gateway(
     worker: &WorkerState,
     rpc_port: Option<u16>,
+) -> Result<(Arc<Gateway>, SharedUpstream)> {
+    build_lan_gateway_with_sink(worker, rpc_port, None, None)
+}
+
+/// Build the LAN worker `KVRPC/1` gateway with an optional log file and live event sink.
+pub fn build_lan_gateway_with_sink(
+    worker: &WorkerState,
+    rpc_port: Option<u16>,
+    log: Option<std::path::PathBuf>,
+    on_log: Option<LogSink>,
 ) -> Result<(Arc<Gateway>, SharedUpstream)> {
     let key = PinnedKey::from_pem(&worker.public_pem)
         .context("Stored coordinator public key is invalid")?;
@@ -108,7 +126,8 @@ pub fn build_lan_gateway(
         upstream: upstream.clone(),
         node_tag: None,
         tailscale: None,
-        log: None,
+        log,
+        on_log,
         now: gateway::system_now,
     });
     Ok((gw, upstream))
@@ -221,7 +240,19 @@ async fn run_worker_with(
 ) -> Result<()> {
     let ip = resolve_worker_bind_for_peer(bind, &worker.coordinator_addr)?;
     let gw_addr = SocketAddr::new(ip, worker.gateway_port);
-    let (gw, _upstream) = build_lan_gateway(&worker, rpc_port)?;
+    let log_file = if as_json {
+        worker_log_path().ok()
+    } else {
+        None
+    };
+    let on_log: Option<LogSink> = if as_json {
+        None
+    } else {
+        Some(Arc::new(|line: &str| {
+            eprintln!("{}", format_worker_event(line));
+        }))
+    };
+    let (gw, _upstream) = build_lan_gateway_with_sink(&worker, rpc_port, log_file, on_log)?;
     let listener = TcpListener::bind(gw_addr)
         .await
         .with_context(|| format!("Could not bind KVRPC/1 gateway on {gw_addr}"))?;
@@ -246,13 +277,18 @@ async fn run_worker_with(
             }))?
         );
     } else {
+        let mode = match rpc_port {
+            Some(p) => format!("serving rpc-server on 127.0.0.1:{p}"),
+            None => "ping/heartbeat mode".to_string(),
+        };
         println!(
-            "LAN worker '{}' listening on {} (pinned key {}, Ctrl+C to stop)",
-            worker.name, endpoint, worker.key_id
+            "LAN worker '{}' listening on {} ({}, pinned key {}, Ctrl+C to stop)",
+            worker.name, endpoint, mode, worker.key_id
         );
     }
 
     // Immediate heartbeat on startup so the coordinator sees this worker online right away.
+    let mut last_heartbeat_ok: Option<bool>;
     match send_worker_heartbeat(
         &client,
         &worker,
@@ -264,15 +300,27 @@ async fn run_worker_with(
     .await
     {
         Ok(reply) => {
-            for w in reply.warnings {
-                if !as_json {
-                    eprintln!("warning: {w}");
+            last_heartbeat_ok = Some(true);
+            if !as_json {
+                eprintln!(
+                    "{}",
+                    format_worker_event(&format!(
+                        "heartbeat ok -> coordinator {}",
+                        worker.coordinator_addr
+                    ))
+                );
+                for w in reply.warnings {
+                    eprintln!("{}", format_worker_event(&format!("warning: {w}")));
                 }
             }
         }
         Err(err) => {
+            last_heartbeat_ok = Some(false);
             if !as_json {
-                eprintln!("warning: initial heartbeat failed: {err}");
+                eprintln!(
+                    "{}",
+                    format_worker_event(&format!("initial heartbeat failed: {err}"))
+                );
             }
         }
     }
@@ -288,7 +336,7 @@ async fn run_worker_with(
         tokio::select! {
             _ = &mut stop => break,
             _ = ticker.tick() => {
-                if let Err(err) = send_worker_heartbeat(
+                match send_worker_heartbeat(
                     &client,
                     &worker,
                     &endpoint,
@@ -298,8 +346,31 @@ async fn run_worker_with(
                 )
                 .await
                 {
-                    if !as_json {
-                        eprintln!("warning: heartbeat failed: {err}");
+                    Ok(reply) => {
+                        if last_heartbeat_ok != Some(true) && !as_json {
+                            eprintln!(
+                                "{}",
+                                format_worker_event(&format!(
+                                    "heartbeat recovered -> coordinator {}",
+                                    worker.coordinator_addr
+                                ))
+                            );
+                        }
+                        if !as_json {
+                            for w in reply.warnings {
+                                eprintln!("{}", format_worker_event(&format!("warning: {w}")));
+                            }
+                        }
+                        last_heartbeat_ok = Some(true);
+                    }
+                    Err(err) => {
+                        if last_heartbeat_ok != Some(false) && !as_json {
+                            eprintln!(
+                                "{}",
+                                format_worker_event(&format!("heartbeat failed: {err}"))
+                            );
+                        }
+                        last_heartbeat_ok = Some(false);
                     }
                 }
             }
@@ -307,6 +378,9 @@ async fn run_worker_with(
     }
 
     gw_task.abort();
+    if !as_json {
+        eprintln!("{}", format_worker_event("shutting down"));
+    }
     Ok(())
 }
 
@@ -392,8 +466,14 @@ mod tests {
             enrolled_at: now_unix(),
         };
 
-        // Start real KVRPC/1 gateway from build_lan_gateway and verify ping succeeds.
-        let (gw, _) = build_lan_gateway(&worker, None).unwrap();
+        // Start real KVRPC/1 gateway from build_lan_gateway_with_sink and verify
+        // both ping success and live secret-free event sink delivery.
+        let events: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(vec![]));
+        let events_sink = events.clone();
+        let sink: LogSink = Arc::new(move |line: &str| {
+            events_sink.lock().unwrap().push(format_worker_event(line));
+        });
+        let (gw, _) = build_lan_gateway_with_sink(&worker, None, None, Some(sink)).unwrap();
         let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gw_addr = gw_listener.local_addr().unwrap();
         let gw_task = tokio::spawn(async move {
@@ -414,6 +494,17 @@ mod tests {
         assert!(ping_worker(gw_addr, &ticket, Duration::from_secs(3))
             .await
             .is_ok());
+        assert!(
+            ping_worker(gw_addr, "invalid-ticket", Duration::from_secs(3))
+                .await
+                .is_err()
+        );
+
+        let logged = events.lock().unwrap().clone();
+        assert!(logged.iter().any(|l| l.starts_with("[worker] ping from ")));
+        assert!(logged.iter().any(|l| l.starts_with("[worker] refused ")));
+        assert!(logged.iter().all(|l| !l.contains(&worker.token)));
+        assert!(logged.iter().all(|l| !l.contains(&ticket)));
 
         // Valid heartbeat succeeds with no warnings.
         let reply = send_worker_heartbeat(
@@ -465,7 +556,7 @@ mod tests {
         .await
         .unwrap();
         run_worker_with(
-            persisted_worker,
+            persisted_worker.clone(),
             Some("127.0.0.1"),
             None,
             false,
@@ -473,6 +564,30 @@ mod tests {
         )
         .await
         .unwrap();
+
+        // Exercise rpc-port display branch and initial heartbeat failure branch.
+        let unreachable_worker = WorkerState {
+            coordinator_addr: "127.0.0.1:9".into(),
+            ..persisted_worker
+        };
+        run_worker_with(
+            unreachable_worker,
+            Some("127.0.0.1"),
+            Some(50051),
+            false,
+            tokio::time::sleep(Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
+        assert!(is_allowed_lan_ip(
+            resolve_worker_bind_for_peer(None, "127.0.0.1:50055").unwrap()
+        ));
+        assert_eq!(
+            resolve_worker_bind_for_peer(Some("127.0.0.1"), "127.0.0.1:50055")
+                .unwrap()
+                .to_string(),
+            "127.0.0.1"
+        );
 
         gw_task.abort();
         coord_task.abort();
