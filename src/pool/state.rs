@@ -142,6 +142,38 @@ pub fn worker_state_path() -> Result<PathBuf> {
     Ok(pool_dir()?.join("worker.json"))
 }
 
+pub fn worker_log_path() -> Result<PathBuf> {
+    Ok(pool_dir()?.join("worker.log"))
+}
+
+pub fn worker_pid_path() -> Result<PathBuf> {
+    Ok(pool_dir()?.join("worker.pid"))
+}
+
+pub fn save_worker_pid(pid: u32) -> Result<PathBuf> {
+    let path = worker_pid_path()?;
+    write_private(&path, format!("{pid}\n").as_bytes())?;
+    Ok(path)
+}
+
+pub fn load_worker_pid() -> Result<Option<u32>> {
+    let path = worker_pid_path()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw =
+        fs::read_to_string(&path).with_context(|| format!("Could not read {}", path.display()))?;
+    Ok(raw.trim().parse::<u32>().ok())
+}
+
+pub fn remove_worker_pid() -> Result<()> {
+    let path = worker_pid_path()?;
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    Ok(())
+}
+
 pub fn save_coordinator_key(pkcs8_der: &[u8]) -> Result<PathBuf> {
     let path = coordinator_key_path()?;
     write_private(&path, pkcs8_der)?;
@@ -212,11 +244,17 @@ pub fn load_worker() -> Result<Option<WorkerState>> {
 
 pub fn remove_worker() -> Result<bool> {
     let path = worker_state_path()?;
+    let pid = worker_pid_path()?;
+    let mut removed = false;
     if path.exists() {
         fs::remove_file(&path)?;
-        return Ok(true);
+        removed = true;
     }
-    Ok(false)
+    if pid.exists() {
+        fs::remove_file(&pid)?;
+        removed = true;
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -284,8 +322,15 @@ mod tests {
         };
         save_worker(&worker).unwrap();
         assert_eq!(load_worker().unwrap().unwrap(), worker);
+        assert_eq!(load_worker_pid().unwrap(), None);
+        save_worker_pid(51515).unwrap();
+        assert_eq!(load_worker_pid().unwrap(), Some(51515));
+        remove_worker_pid().unwrap();
+        assert_eq!(load_worker_pid().unwrap(), None);
+        save_worker_pid(51516).unwrap();
         assert!(remove_worker().unwrap());
         assert!(load_worker().unwrap().is_none());
+        assert!(load_worker_pid().unwrap().is_none());
 
         std::env::remove_var("KNAIX_POOL_DIR");
         let _ = fs::remove_dir_all(&tmp);

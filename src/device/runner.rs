@@ -395,6 +395,7 @@ pub async fn run(say: &dyn Fn(&str)) -> Result<()> {
             .and_then(tailnet::node_tag_for),
         tailscale: Some(ts.clone()),
         log: state::gateway_log_path().ok(),
+        on_log: None,
         now: gateway::system_now,
     });
     let gateway_task = tokio::spawn(gw.serve(listener));
