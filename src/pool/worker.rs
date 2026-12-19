@@ -556,7 +556,7 @@ mod tests {
         .await
         .unwrap();
         run_worker_with(
-            persisted_worker,
+            persisted_worker.clone(),
             Some("127.0.0.1"),
             None,
             false,
@@ -564,6 +564,30 @@ mod tests {
         )
         .await
         .unwrap();
+
+        // Exercise rpc-port display branch and initial heartbeat failure branch.
+        let unreachable_worker = WorkerState {
+            coordinator_addr: "127.0.0.1:9".into(),
+            ..persisted_worker
+        };
+        run_worker_with(
+            unreachable_worker,
+            Some("127.0.0.1"),
+            Some(50051),
+            false,
+            tokio::time::sleep(Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
+        assert!(is_allowed_lan_ip(
+            resolve_worker_bind_for_peer(None, "127.0.0.1:50055").unwrap()
+        ));
+        assert_eq!(
+            resolve_worker_bind_for_peer(Some("127.0.0.1"), "127.0.0.1:50055")
+                .unwrap()
+                .to_string(),
+            "127.0.0.1"
+        );
 
         gw_task.abort();
         coord_task.abort();
