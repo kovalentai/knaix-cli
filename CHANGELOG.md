@@ -2,6 +2,16 @@
 
 All notable changes to the Knaix CLI will be documented in this file.
 
+## [0.13.0] - 2026-12-19
+
+This minor release adds background daemon mode for LAN pool workers, a matching `--worker` flag for `knaix pool stop`, and live secret-free `KVRPC/1` event logging. All existing flags and state files remain backward compatible.
+
+### Added
+
+- **Background worker mode (`knaix pool worker --daemon`).** Detached LAN workers log to `~/.knaix/pool/worker.log` (`0o600`), store their PID in `~/.knaix/pool/worker.pid` (`0o600`), verify startup health, and print `tail -f` and `knaix pool stop --worker` commands.
+- **Worker stop command (`knaix pool stop --worker`).** Stops a background LAN worker, removes `worker.pid`, and supports `-o json`.
+- **Live `KVRPC/1` worker event logs.** Added an optional `on_log` sink on the `KVRPC/1` gateway so `knaix pool worker` emits secret-free `[worker] ...` events for pings, tunnel opens/closes, refusals, heartbeat state transitions, and shutdown. In `-o json` mode, gateway events are written to `worker.log` instead of stdout.
+
 ## [0.12.2] - 2026-12-18
 
 This patch release fixes `--tensor-split` ordering for `llama.cpp`, widens the default LAN RTT ceiling for home and office Wi-Fi pools, and upgrades `KVRPC/1` forwarder buffers for faster tensor uploads. All existing flags and state files remain backward compatible.
