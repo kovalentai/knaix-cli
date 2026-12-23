@@ -1,0 +1,59 @@
+name: Protected files
+
+# Blocks external fork pull requests from modifying licensing, attribution,
+# ownership, or CI/release workflow files, and flags unusually large fork diffs
+# that often come from accidental rebrand or AI-agent pull requests.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: Protected files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Depth 2 includes the PR merge commit (HEAD) and both parents so
+          # `git diff HEAD^1 HEAD` lists every file changed in the PR.
+          fetch-depth: 2
+
+      - name: Check fork changes
+        env:
+          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "$IS_FORK" != "true" ]; then
+            echo "Same-repository pull request; protected-file ownership is enforced via CODEOWNERS."
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only HEAD^1 HEAD)"
+          FILE_COUNT="$(printf '%s\n' "$CHANGED" | sed '/^$/d' | wc -l | tr -d ' ')"
+
+          VIOLATIONS=""
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              LICENSE|LICENSE.*|NOTICE|NOTICE.*|.github/CODEOWNERS|.github/workflows/*)
+                VIOLATIONS="${VIOLATIONS}${path}"$'\n'
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          if [ -n "$VIOLATIONS" ]; then
+            echo "::error::External fork pull requests cannot modify LICENSE, NOTICE, CODEOWNERS, or .github/workflows/ files:"
+            printf '%s' "$VIOLATIONS"
+            exit 1
+          fi
+
+          if [ "$FILE_COUNT" -ge 50 ]; then
+            echo "::warning::Fork pull request modifies ${FILE_COUNT} files. Verify this was intended for upstream rather than a fork."
+          fi
+
+          echo "Checked ${FILE_COUNT} changed file(s); no protected files modified."

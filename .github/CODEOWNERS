@@ -1,0 +1,6 @@
+# Require maintainer review for licensing, release plumbing, and dependency manifests.
+/LICENSE @Kourchenko
+/NOTICE @Kourchenko
+/Cargo.toml @Kourchenko
+/Cargo.lock @Kourchenko
+/.github/ @Kourchenko
